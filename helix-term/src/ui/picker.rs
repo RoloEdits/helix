@@ -83,7 +83,8 @@ impl From<DocumentId> for PathOrId<'_> {
 
 type FileCallback<T> = Box<dyn for<'a> Fn(&'a Editor, &'a T) -> Option<FileLocation<'a>>>;
 
-/// File path and range of lines (used to align and highlight lines)
+type RefreshCallback<T> = Box<dyn Fn(&Editor) -> Vec<T>>;
+
 pub type FileLocation<'a> = (PathOrId<'a>, Option<(usize, usize)>);
 
 pub enum CachedPreview {
@@ -269,6 +270,7 @@ pub struct Picker<T: 'static + Send + Sync, D: 'static> {
     read_buffer: Vec<u8>,
     /// Given an item in the picker, return the file path and line number to display.
     file_fn: Option<FileCallback<T>>,
+    refresh_fn: Option<RefreshCallback<T>>,
     /// An event handler for syntax highlighting the currently previewed file.
     preview_highlight_handler: Sender<Arc<Path>>,
     dynamic_query_handler: Option<Sender<DynamicQueryChange>>,
@@ -395,6 +397,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             preview_cache: HashMap::new(),
             read_buffer: Vec::with_capacity(1024),
             file_fn: None,
+            refresh_fn: None,
             preview_highlight_handler: PreviewHighlightHandler::<T, D>::default().spawn(),
             dynamic_query_handler: None,
         }
@@ -425,6 +428,23 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
         // not true this could be a separate builder function
         self.matcher.update_config(Config::DEFAULT.match_paths());
         self
+    }
+
+    pub fn with_refresh(mut self, refresh_fn: impl Fn(&Editor) -> Vec<T> + 'static) -> Self {
+        self.refresh_fn = Some(Box::new(refresh_fn));
+        self
+    }
+
+    fn refresh(&mut self, editor: &Editor) {
+        let Some(refresh_fn) = &self.refresh_fn else {
+            return;
+        };
+        let items = refresh_fn(editor);
+        self.matcher.restart(true);
+        let injector = self.matcher.injector();
+        for item in items {
+            inject_nucleo_item(&injector, &self.columns, item, &self.editor_data);
+        }
     }
 
     pub fn with_history_register(mut self, history_register: Option<char>) -> Self {
@@ -1174,6 +1194,12 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
             }
             ctrl!('t') => {
                 self.toggle_preview();
+            }
+            ctrl!('q') => {
+                if let Some(option) = self.selection() {
+                    (self.callback_fn)(ctx, option, Action::Close);
+                    self.refresh(ctx.editor);
+                }
             }
             _ => {
                 self.prompt_handle_event(event, ctx);

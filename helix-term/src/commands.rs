@@ -3571,8 +3571,6 @@ impl PathStyleConfig {
 }
 
 fn buffer_picker(cx: &mut Context) {
-    let current = view!(cx.editor).doc;
-
     struct BufferMeta<'a> {
         id: DocumentId,
         path: Option<Cow<'a, Path>>,
@@ -3581,26 +3579,30 @@ fn buffer_picker(cx: &mut Context) {
         focused_at: std::time::Instant,
     }
 
-    let new_meta = |doc: &Document| BufferMeta {
-        id: doc.id(),
-        path: doc
-            .path()
-            .map(ToOwned::to_owned)
-            .map(helix_stdx::path::get_relative_path),
-        is_modified: doc.is_modified(),
-        is_current: doc.id() == current,
-        focused_at: doc.focused_at,
-    };
+    fn collect_items(editor: &Editor) -> Vec<BufferMeta<'static>> {
+        let current = view!(editor).doc;
 
-    let mut items = cx
-        .editor
-        .documents
-        .values()
-        .map(new_meta)
-        .collect::<Vec<BufferMeta>>();
+        let mut items = editor
+            .documents
+            .values()
+            .map(|doc| BufferMeta {
+                id: doc.id(),
+                path: doc
+                    .path()
+                    .map(ToOwned::to_owned)
+                    .map(helix_stdx::path::get_relative_path),
+                is_modified: doc.is_modified(),
+                is_current: doc.id() == current,
+                focused_at: doc.focused_at,
+            })
+            .collect::<Vec<BufferMeta>>();
 
-    // mru
-    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.focused_at));
+        items.sort_unstable_by_key(|item| std::cmp::Reverse(item.focused_at));
+
+        items
+    }
+
+    let items = collect_items(cx.editor);
 
     let columns = [
         PickerColumn::new("id", |meta: &BufferMeta, _| meta.id.to_string().into()),
@@ -3649,7 +3651,8 @@ fn buffer_picker(cx: &mut Context) {
             (cursor_line, cursor_line)
         });
         Some((meta.id.into(), lines))
-    });
+    })
+    .with_refresh(collect_items);
     cx.push_layer(Box::new(overlaid(picker)));
 }
 
