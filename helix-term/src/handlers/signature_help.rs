@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_event::{cancelable_future, register_hook, send_blocking, TaskController, TaskHandle};
-use helix_lsp::lsp::{self, SignatureInformation};
-use helix_stdx::rope::RopeSliceExt;
 use helix_view::document::Mode;
 use helix_view::events::{DocumentDidChange, SelectionDidChange};
 use helix_view::handlers::lsp::{SignatureHelpEvent, SignatureHelpInvoked};
 use helix_view::Editor;
+use lsp::types::{ActiveParameter, SignatureInformation};
+use stdx::rope::RopeSliceExt as _;
 use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
 
@@ -106,7 +106,7 @@ pub fn request_signature_help(
 ) {
     let (view, doc) = current!(editor);
 
-    // TODO merge multiple language server signature help into one instead of just taking the first language server that supports it
+    // TODO merge multiple language server signature help into one instead of just taking the first language server that supports it.
     let future = doc
         .language_servers_with_feature(LanguageServerFeature::SignatureHelp)
         .find_map(|language_server| {
@@ -143,16 +143,23 @@ fn active_param_range(
 ) -> Option<(usize, usize)> {
     let param_idx = signature
         .active_parameter
+        .and_then(|param| match param {
+            ActiveParameter::Int(num) => Some(num),
+            ActiveParameter::Null => None,
+        })
         .or(response_active_parameter)
         .unwrap_or(0) as usize;
+
     let param = signature.parameters.as_ref()?.get(param_idx)?;
+
     match &param.label {
-        lsp::ParameterLabel::Simple(string) => {
+        lsp::types::ParameterInformationLabel::String(string) => {
             let start = signature.label.find(string.as_str())?;
             Some((start, start + string.len()))
         }
-        lsp::ParameterLabel::LabelOffsets([start, end]) => {
-            // LS sends offsets based on utf-16 based string representation
+        lsp::types::ParameterInformationLabel::Tuple((start, end)) => {
+            // TODO: Check this is correct.
+            // LSP can send offsets based on UTF-16 based string representation
             // but highlighting in helix is done using byte offset.
             use helix_core::str_utils::char_to_byte_idx;
             let from = char_to_byte_idx(&signature.label, *start as usize);
@@ -166,7 +173,7 @@ pub fn show_signature_help(
     editor: &mut Editor,
     compositor: &mut Compositor,
     invoked: SignatureHelpInvoked,
-    response: Option<lsp::SignatureHelp>,
+    response: Option<lsp::types::SignatureHelp>,
 ) {
     let config = &editor.config();
 
@@ -216,12 +223,18 @@ pub fn show_signature_help(
         .signatures
         .into_iter()
         .map(|s| {
-            let active_param_range = active_param_range(&s, response.active_parameter);
+            let active_param_range = active_param_range(
+                &s,
+                response.active_parameter.and_then(|param| match param {
+                    ActiveParameter::Int(num) => Some(num),
+                    ActiveParameter::Null => None,
+                }),
+            );
 
             let signature_doc = if config.lsp.display_signature_help_docs {
                 s.documentation.map(|doc| match doc {
-                    lsp::Documentation::String(s) => s,
-                    lsp::Documentation::MarkupContent(markup) => markup.value,
+                    lsp::types::Documentation::String(s) => s,
+                    lsp::types::Documentation::MarkupContent(markup) => markup.value,
                 })
             } else {
                 None
@@ -306,9 +319,9 @@ fn signature_help_post_insert_char_hook(
 
     let capabilities = language_server.capabilities();
 
-    if let lsp::ServerCapabilities {
+    if let lsp::types::ServerCapabilities {
         signature_help_provider:
-            Some(lsp::SignatureHelpOptions {
+            Some(lsp::types::SignatureHelpOptions {
                 trigger_characters: Some(triggers),
                 // TODO: retrigger_characters
                 ..

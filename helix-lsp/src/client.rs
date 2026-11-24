@@ -1,47 +1,41 @@
 use crate::{
+    Error, LanguageServerId, OffsetEncoding, Result, StartupError,
+    connection::{self, Connection},
     file_operations::FileOperationsInterest,
-    find_lsp_workspace, jsonrpc,
-    transport::{Payload, Transport},
-    Call, Error, LanguageServerId, OffsetEncoding, Result,
+    jsonrpc::{
+        EditorMessage, Id, Message, Notification, Request, Response, Results, channel::Channel,
+    },
+    workspace,
 };
-use log::info;
+use dashmap::DashSet;
+use log::{error, info, warn};
+use sonic_rs::{JsonValueTrait, Value};
+use stdx::maybe;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+#[allow(clippy::wildcard_imports)]
+use types::{notification::*, request::*, *};
 
-use crate::lsp::{
-    self, notification::DidChangeWorkspaceFolders, CodeActionCapabilityResolveSupport,
-    DidChangeWorkspaceFoldersParams, OneOf, PositionEncodingKind, SignatureHelp, Url,
-    WorkspaceFolder, WorkspaceFoldersChangeEvent,
-};
 use helix_core::{
-    find_workspace,
-    syntax::config::{LanguageServerFeature, RootMarkers},
-    ChangeSet, Rope,
-};
-use helix_loader::VERSION_AND_GIT_HASH;
-use helix_stdx::path;
-use parking_lot::Mutex;
-use serde::Deserialize;
-use serde_json::Value;
-use std::{collections::HashMap, path::PathBuf};
-use std::{
-    ffi::OsStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+    ChangeSet, Rope, RopeSlice,
+    syntax::config::{
+        LanguageConfiguration, LanguageServerConfiguration, LanguageServerFeature, RootMarkers,
     },
 };
+use helix_loader::VERSION_AND_GIT_HASH;
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::sync::{Arc, atomic::Ordering};
+use std::{collections::HashMap, convert::From, path::PathBuf, time::Duration};
 use std::{future::Future, sync::OnceLock};
 use std::{path::Path, process::Stdio};
 use tokio::{
     io::{BufReader, BufWriter},
     process::{Child, Command},
-    sync::{
-        mpsc::{channel, UnboundedReceiver, UnboundedSender},
-        Notify, OnceCell,
-    },
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
 };
 
-fn workspace_for_uri(uri: lsp::Url) -> WorkspaceFolder {
-    lsp::WorkspaceFolder {
+fn workspace_for_uri(uri: Uri) -> WorkspaceFolder {
+    WorkspaceFolder {
         name: uri
             .path()
             .rsplit('/')
@@ -53,152 +47,671 @@ fn workspace_for_uri(uri: lsp::Url) -> WorkspaceFolder {
 }
 
 #[derive(Debug)]
-pub struct Client {
+pub struct LanguageServer {
+    _process: Child,
     id: LanguageServerId,
     name: String,
-    _process: Child,
-    server_tx: UnboundedSender<Payload>,
-    request_counter: AtomicU64,
-    pub(crate) capabilities: OnceCell<lsp::ServerCapabilities>,
+    connection: Arc<Connection>,
+    to_language_server: UnboundedSender<EditorMessage>,
+    pub(crate) has_feature: DashSet<LanguageServerFeature>,
+    pub(crate) capabilities: OnceLock<ServerCapabilities>,
+    offset_encoding: OnceLock<OffsetEncoding>,
     pub(crate) file_operation_interest: OnceLock<FileOperationsInterest>,
-    config: Option<Value>,
-    root_path: std::path::PathBuf,
-    root_uri: Option<lsp::Url>,
-    workspace_folders: Mutex<Vec<lsp::WorkspaceFolder>>,
-    initialize_notify: Arc<Notify>,
-    /// Notified by the transport once `exit` has been flushed to the server's stdin.
-    shutdown_flushed: Arc<Notify>,
-    /// workspace folders added while the server is still initializing
-    req_timeout: u64,
+    config: Option<Value>, // TODO: use concrete type?
+    root_path: PathBuf,
+    root_uri: Option<Uri>,
+    // TODO:Find away to remove the need to track this state.
+    /// Workspace folders added while the server is still initializing
+    workspace_folders: Mutex<Vec<WorkspaceFolder>>,
+    /// Default timeout for requests; the longest the server can go without responding.
+    timeout: Duration,
 }
 
-impl Client {
-    pub fn try_add_doc(
-        self: &Arc<Self>,
-        root_markers: &RootMarkers,
-        manual_roots: &[PathBuf],
+impl LanguageServer {
+    /// Takes both a `LanguageConfiguration` and `LanguageServerConfiguration` on to ensure that it is only called when it makes sense.
+    #[expect(clippy::type_complexity)]
+    pub fn start(
+        id: LanguageServerId,
+        name: String,
+        language_config: &LanguageConfiguration,
+        language_server_config: &LanguageServerConfiguration,
         doc_path: Option<&std::path::Path>,
-        may_support_workspace: bool,
-    ) -> bool {
-        let (workspace, workspace_is_cwd) = find_workspace();
-        let workspace = path::normalize(workspace);
-        let root = find_lsp_workspace(
+        root_dirs: &[PathBuf],
+    ) -> Result<(Arc<Self>, UnboundedReceiver<(LanguageServerId, Message)>), StartupError> {
+        let (workspace, workspace_is_cwd) = helix_loader::find_workspace();
+        let workspace = stdx::path::normalize(workspace);
+
+        let root = crate::workspace::find(
             doc_path
                 .and_then(|x| x.parent().and_then(|x| x.to_str()))
                 .unwrap_or("."),
-            root_markers,
-            manual_roots,
+            &language_config.roots,
+            language_config
+                .workspace_lsp_roots
+                .as_deref()
+                .unwrap_or(root_dirs),
             &workspace,
             workspace_is_cwd,
         );
-        let root_uri = root
-            .as_ref()
-            .and_then(|root| lsp::Url::from_file_path(root).ok());
 
-        if self.root_path == root.unwrap_or(workspace)
-            || root_uri.as_ref().is_some_and(|root_uri| {
-                self.workspace_folders
-                    .lock()
-                    .iter()
-                    .any(|workspace| &workspace.uri == root_uri)
-            })
+        // `root_uri` and `workspace_folder` can be empty in case there is no
+        // workspace; `root_url` can not: use `workspace` as a fallback.
+        let root_path = root.clone().unwrap_or_else(|| workspace.clone());
+        let root_uri = root.and_then(|root| Uri::from_file_path(root).ok());
+
+        info!("Starting lsp {name:?} in root {}", root_path.display());
+
+        if let Some(globset) = &language_server_config.required_root_patterns
+            && !root_path
+                .read_dir()?
+                .flatten()
+                .map(|entry| entry.file_name())
+                .any(|entry| globset.is_match(entry))
         {
-            // workspace URI is already registered so we can use this client
-            return true;
+            // TODO: Also show the globset that should be matched: https://github.com/BurntSushi/ripgrep/issues/3274
+            warn!(
+                "The lsp {name:?} tried to start at `{}` but failed to match it's 'required_root_patterns'",
+                root_path.display()
+            );
+            return Err(StartupError::NoRequiredRootFound);
         }
 
-        // this server definitely doesn't support multiple workspace, no need to check capabilities
-        if !may_support_workspace {
-            return false;
-        }
+        // Resolves the path to the binary
+        let program = stdx::env::which(&language_server_config.command)?;
 
-        let Some(capabilities) = self.capabilities.get() else {
-            let client = Arc::clone(self);
-            // initialization hasn't finished yet, deal with this new root later
-            // TODO: In the edgecase that a **new root** is added
-            // for an LSP that **doesn't support workspace_folders** before initaliation is finished
-            // the new roots are ignored.
-            // That particular edgecase would require retroactively spawning new LSP
-            // clients and therefore also require us to retroactively update the corresponding
-            // documents LSP client handle. It's doable but a pretty weird edgecase so let's
-            // wait and see if anyone ever runs into it.
-            tokio::spawn(async move {
-                client.initialize_notify.notified().await;
-                if let Some(workspace_folders_caps) = client
-                    .capabilities()
-                    .workspace
-                    .as_ref()
-                    .and_then(|cap| cap.workspace_folders.as_ref())
-                    .filter(|cap| cap.supported.unwrap_or(false))
-                {
-                    client.add_workspace_folder(
-                        root_uri,
-                        workspace_folders_caps.change_notifications.as_ref(),
-                    );
-                }
-            });
-            return true;
+        let mut process = Command::new(program)
+            .envs(&language_server_config.environment)
+            .args(&language_server_config.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(&root_path)
+            // WARN: Process must be reaped on drop.
+            .kill_on_drop(true)
+            .spawn()?;
+
+        // TODO: Do we need BufReader/Writer here? Or do we use async wrappers on unblock?
+        let send = BufWriter::new(process.stdin.take().expect("Failed to open stdin"));
+        let recv = BufReader::new(process.stdout.take().expect("Failed to open stdout"));
+        let err = BufReader::new(process.stderr.take().expect("Failed to open stderr"));
+
+        let (connection, from_language_server, to_language_server) = connection::open(
+            id,
+            name.clone(),
+            Channel::new(recv),
+            Channel::new(send),
+            Channel::new(err),
+        );
+
+        let workspace_folders = root_uri
+            .clone()
+            .map(|root| vec![workspace_for_uri(root)])
+            .unwrap_or_default();
+
+        let language_server = Self {
+            id,
+            _process: process,
+            name,
+            connection,
+            root_path,
+            root_uri,
+            to_language_server,
+            has_feature: DashSet::new(),
+            capabilities: OnceLock::new(),
+            offset_encoding: OnceLock::new(),
+            file_operation_interest: OnceLock::new(),
+            config: language_server_config.config.clone(),
+            timeout: Duration::from_secs(language_server_config.timeout),
+
+            // TODO: Get rid of.
+            workspace_folders: Mutex::new(workspace_folders),
         };
 
-        if let Some(workspace_folders_caps) = capabilities
-            .workspace
-            .as_ref()
-            .and_then(|cap| cap.workspace_folders.as_ref())
-            .filter(|cap| cap.supported.unwrap_or(false))
-        {
-            self.add_workspace_folder(
-                root_uri,
-                workspace_folders_caps.change_notifications.as_ref(),
-            );
-            true
-        } else {
-            // the server doesn't support multi workspaces, we need a new client
-            false
-        }
+        Ok((Arc::new(language_server), from_language_server))
     }
 
+    #[inline]
+    pub const fn id(&self) -> LanguageServerId {
+        let language_server = self;
+        language_server.id
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        let language_server = self;
+        &language_server.name
+    }
+
+    #[inline]
+    pub const fn config(&self) -> Option<&Value> {
+        let language_server = self;
+        language_server.config.as_ref()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        let language_server = self;
+        language_server.connection.is_initialized()
+    }
+
+    #[inline]
+    pub fn set_as_initialized(&self) {
+        let language_server = self;
+
+        debug_assert!(!language_server.has_exited());
+        debug_assert!(!language_server.is_shutdown());
+        debug_assert!(!language_server.is_initialized());
+
+        language_server
+            .connection
+            .is_initialized
+            .store(true, Ordering::Release);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        let language_server = self;
+        language_server.connection.is_shutdown()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_exited(&self) -> bool {
+        let language_server = self;
+        language_server.connection.has_exited()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn supports_feature(&self, feature: LanguageServerFeature) -> bool {
+        let language_server = self;
+        language_server.has_feature.contains(&feature)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn capabilities(&self) -> &ServerCapabilities {
+        let language_server = self;
+
+        debug_assert!(language_server.is_initialized());
+
+        language_server
+            .capabilities
+            .get()
+            .expect("Only initialized language servers should be called")
+    }
+
+    #[inline]
+    pub fn set_capabilities(&self, capabilities: ServerCapabilities) {
+        let language_server = self;
+
+        // NOTE: We do not support dynamic registration.
+        let capabilities = language_server.capabilities.get_or_init(|| capabilities);
+
+        if capabilities.completion_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Completion);
+        }
+
+        if matches!(
+            capabilities.hover_provider,
+            Some(HoverProvider::Bool(true) | HoverProvider::HoverOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Hover);
+        }
+
+        if capabilities.signature_help_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::SignatureHelp);
+        }
+
+        if matches!(
+            capabilities.declaration_provider,
+            Some(
+                DeclarationProvider::Bool(true)
+                    | DeclarationProvider::DeclarationOptions(_)
+                    | DeclarationProvider::DeclarationRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::GotoDeclaration);
+        }
+
+        if matches!(
+            capabilities.definition_provider,
+            Some(DefinitionProvider::Bool(true) | DefinitionProvider::DefinitionOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::GotoDefinition);
+        }
+
+        if matches!(
+            capabilities.type_definition_provider,
+            Some(
+                TypeDefinitionProvider::Bool(true)
+                    | TypeDefinitionProvider::TypeDefinitionOptions(_)
+                    | TypeDefinitionProvider::TypeDefinitionRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::GotoTypeDefinition);
+        }
+
+        if matches!(
+            capabilities.implementation_provider,
+            Some(
+                ImplementationProvider::Bool(true)
+                    | ImplementationProvider::ImplementationOptions(_)
+                    | ImplementationProvider::ImplementationRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::GotoImplementation);
+        }
+
+        if matches!(
+            capabilities.references_provider,
+            Some(ReferencesProvider::Bool(true) | ReferencesProvider::ReferenceOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::GotoReference);
+        }
+
+        if matches!(
+            capabilities.document_highlight_provider,
+            Some(
+                DocumentHighlightProvider::Bool(true)
+                    | DocumentHighlightProvider::DocumentHighlightOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentHighlight);
+        }
+
+        if matches!(
+            capabilities.document_symbol_provider,
+            Some(
+                DocumentSymbolProvider::Bool(true)
+                    | DocumentSymbolProvider::DocumentSymbolOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentSymbol);
+        }
+
+        if matches!(
+            capabilities.code_action_provider,
+            Some(CodeActionProvider::Bool(true) | CodeActionProvider::CodeActionOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::CodeAction);
+        }
+
+        if matches!(
+            capabilities.code_action_provider,
+            Some(CodeActionProvider::Bool(true) | CodeActionProvider::CodeActionOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::CodeAction);
+        }
+
+        if matches!(
+            capabilities.code_lens_provider,
+            Some(CodeLensOptions {
+                resolve_provider: Some(true),
+                ..
+            })
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::CodeLens);
+        }
+
+        if capabilities.document_link_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentLink);
+        }
+
+        if matches!(
+            capabilities.color_provider,
+            Some(
+                ColorProvider::Bool(true)
+                    | ColorProvider::DocumentColorOptions(_)
+                    | ColorProvider::DocumentColorRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Color);
+        }
+
+        if matches!(
+            capabilities.document_formatting_provider,
+            Some(
+                DocumentFormattingProvider::Bool(true)
+                    | DocumentFormattingProvider::DocumentFormattingOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentFormatting);
+        }
+
+        if matches!(
+            capabilities.document_range_formatting_provider,
+            Some(
+                DocumentRangeFormattingProvider::Bool(true)
+                    | DocumentRangeFormattingProvider::DocumentRangeFormattingOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentRangeFormatting);
+        }
+
+        if capabilities.document_on_type_formatting_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::DocumentOnTypeFormatting);
+        }
+
+        if matches!(
+            capabilities.rename_provider,
+            Some(RenameProvider::Bool(true) | RenameProvider::RenameOptions(_))
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Rename);
+        }
+
+        if matches!(
+            capabilities.folding_range_provider,
+            Some(
+                FoldingRangeProvider::Bool(true)
+                    | FoldingRangeProvider::FoldingRangeOptions(_)
+                    | FoldingRangeProvider::FoldingRangeRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::FoldingRange);
+        }
+
+        if capabilities.execute_command_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::ExecuteCommand);
+        }
+
+        if matches!(
+            capabilities.selection_range_provider,
+            Some(
+                SelectionRangeProvider::Bool(true)
+                    | SelectionRangeProvider::SelectionRangeOptions(_)
+                    | SelectionRangeProvider::SelectionRangeRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::SelectionRange);
+        }
+
+        if matches!(
+            capabilities.linked_editing_range_provider,
+            Some(
+                LinkedEditingRangeProvider::Bool(true)
+                    | LinkedEditingRangeProvider::LinkedEditingRangeOptions(_)
+                    | LinkedEditingRangeProvider::LinkedEditingRangeRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::LinkedEditingRange);
+        }
+
+        if matches!(
+            capabilities.linked_editing_range_provider,
+            Some(
+                LinkedEditingRangeProvider::Bool(true)
+                    | LinkedEditingRangeProvider::LinkedEditingRangeOptions(_)
+                    | LinkedEditingRangeProvider::LinkedEditingRangeRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::LinkedEditingRange);
+        }
+
+        if matches!(
+            capabilities.call_hierarchy_provider,
+            Some(
+                CallHierarchyProvider::Bool(true)
+                    | CallHierarchyProvider::CallHierarchyOptions(_)
+                    | CallHierarchyProvider::CallHierarchyRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::CallHierarchy);
+        }
+
+        if capabilities.semantic_tokens_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::SemanticTokens);
+        }
+
+        if matches!(
+            capabilities.moniker_provider,
+            Some(
+                MonikerProvider::Bool(true)
+                    | MonikerProvider::MonikerOptions(_)
+                    | MonikerProvider::MonikerRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Moniker);
+        }
+
+        if matches!(
+            capabilities.type_hierarchy_provider,
+            Some(
+                TypeHierarchyProvider::Bool(true)
+                    | TypeHierarchyProvider::TypeHierarchyOptions(_)
+                    | TypeHierarchyProvider::TypeHierarchyRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::TypeHierarchy);
+        }
+
+        if matches!(
+            capabilities.inline_value_provider,
+            Some(
+                InlineValueProvider::Bool(true)
+                    | InlineValueProvider::InlineValueOptions(_)
+                    | InlineValueProvider::InlineValueRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::InlineValue);
+        }
+
+        if matches!(
+            capabilities.inlay_hint_provider,
+            Some(
+                InlayHintProvider::Bool(true)
+                    | InlayHintProvider::InlayHintOptions(_)
+                    | InlayHintProvider::InlayHintRegistrationOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::TypeHierarchy);
+        }
+
+        if capabilities.diagnostic_provider.is_some() {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Diagnostic);
+        }
+
+        if matches!(
+            capabilities.workspace_symbol_provider,
+            Some(
+                WorkspaceSymbolProvider::Bool(true)
+                    | WorkspaceSymbolProvider::WorkspaceSymbolOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::Diagnostic);
+        }
+
+        if matches!(
+            capabilities.inline_completion_provider,
+            Some(
+                InlineCompletionProvider::Bool(true)
+                    | InlineCompletionProvider::InlineCompletionOptions(_)
+            )
+        ) {
+            language_server
+                .has_feature
+                .insert(LanguageServerFeature::InlineCompletion);
+        }
+
+        language_server
+            .file_operation_interest
+            .get_or_init(|| FileOperationsInterest::new(&capabilities));
+
+        // TODO: Workspace capabilities (workspaceFolders, fileOperations, textDocumentContent, etc.)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn offset_encoding(&self) -> OffsetEncoding {
+        let language_server = self;
+
+        debug_assert!(language_server.is_initialized());
+
+        *language_server
+            .offset_encoding
+            .get()
+            .expect("only initialized language servers should be called")
+    }
+
+    #[inline]
+    pub fn set_offset_encoding(&self, kind: PositionEncodingKind) {
+        let language_server = self;
+
+        let offset_encoding = match kind {
+            PositionEncodingKind::UTF8 => OffsetEncoding::Utf8,
+            PositionEncodingKind::UTF16 => OffsetEncoding::Utf16,
+            PositionEncodingKind::UTF32 => OffsetEncoding::Utf32,
+        };
+
+        language_server
+            .offset_encoding
+            .get_or_init(|| offset_encoding);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        let language_server = self;
+        language_server.timeout
+    }
+
+    #[inline]
+    pub(crate) fn file_operations_interest(&self) -> &FileOperationsInterest {
+        let language_server = self;
+
+        debug_assert!(language_server.is_initialized());
+
+        language_server
+            .file_operation_interest
+            .get()
+            .expect("only initialized language servers should be called")
+    }
+
+    #[inline]
+    pub(crate) fn remove_pending_request(&self, id: &Id) {
+        let language_server = self;
+        language_server.connection.pending_requests.remove(id);
+    }
+
+    #[inline]
+    pub fn workspace_folders(&self) -> Vec<WorkspaceFolder> {
+        let language_server = self;
+        language_server.workspace_folders.lock().clone()
+    }
+
+    #[inline]
     fn add_workspace_folder(
         &self,
-        root_uri: Option<lsp::Url>,
-        change_notifications: Option<&OneOf<bool, String>>,
+        root_uri: Option<Uri>,
+        change_notifications: Option<&ChangeNotifications>,
     ) {
-        // root_uri is None just means that there isn't really any LSP workspace
-        // associated with this file. For servers that support multiple workspaces
-        // there is just one server so we can always just use that shared instance.
-        // No need to add a new workspace root here as there is no logical root for this file
-        // let the server deal with this
+        let language_sever = self;
+
+        // If `root_uri` is `None` it just means that there isn't really any
+        // LSP workspace associated with this file.
+        //
+        // For servers that support multiple workspaces, there is just one server,
+        // so we can always just use that shared instance; no need to add a new
+        // workspace root here as there is no logical root for this file let the
+        // server deal with this.
         let Some(root_uri) = root_uri else {
             return;
         };
 
-        // server supports workspace folders, let's add the new root to the list
-        self.workspace_folders
+        // Server supports workspace folders, let's add the new root to the list.
+        language_sever
+            .workspace_folders
             .lock()
             .push(workspace_for_uri(root_uri.clone()));
-        if Some(&OneOf::Left(false)) == change_notifications {
-            // server specifically opted out of DidWorkspaceChange notifications
-            // let's assume the server will request the workspace folders itself
-            // and that we can therefore reuse the client (but are done now)
+
+        if Some(&ChangeNotifications::Bool(false)) == change_notifications {
+            // Server specifically opted out of `DidWorkspaceChange` notifications;
+            // assume the server will request the workspace folders itself
+            // and that we can therefore reuse the client (but are done now).
             return;
         }
-        self.did_change_workspace(vec![workspace_for_uri(root_uri)], Vec::new())
+
+        language_sever.did_change_workspace(vec![workspace_for_uri(root_uri)], Vec::new())
     }
 
-    /// Merge FormattingOptions with 'config.format' and return it
-    fn get_merged_formatting_options(
-        &self,
-        options: lsp::FormattingOptions,
-    ) -> lsp::FormattingOptions {
+    /// Merge `FormattingOptions` with `config.format` and return it.
+    fn get_merged_formatting_options(&self, options: FormattingOptions) -> FormattingOptions {
         let config_format = self
             .config
             .as_ref()
             .and_then(|cfg| cfg.get("format"))
-            .and_then(|fmt| HashMap::<String, lsp::FormattingProperty>::deserialize(fmt).ok());
+            .and_then(|fmt| HashMap::<String, FormattingProperty>::deserialize(fmt).ok());
 
         if let Some(mut properties) = config_format {
-            // passed in options take precedence over 'config.format'
+            // Passed in options take precedence over `config.format`.
             properties.extend(options.properties);
-            lsp::FormattingOptions {
+            FormattingOptions {
                 properties,
                 ..options
             }
@@ -207,360 +720,227 @@ impl Client {
         }
     }
 
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    pub fn start(
-        cmd: &str,
-        args: &[String],
-        config: Option<Value>,
-        server_environment: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
-        root_path: PathBuf,
-        root_uri: Option<lsp::Url>,
-        id: LanguageServerId,
-        name: String,
-        req_timeout: u64,
-    ) -> Result<(
-        Self,
-        UnboundedReceiver<(LanguageServerId, Call)>,
-        Arc<Notify>,
-    )> {
-        info!("Starting lsp {name:?} in root {root_path:?}");
-        // Resolve path to the binary
-        let cmd = helix_stdx::env::which(cmd)?;
+    pub fn try_add_doc(
+        self: &Arc<Self>,
+        root_markers: &RootMarkers,
+        manual_roots: &[PathBuf],
+        doc_path: Option<&std::path::Path>,
+        supports_workspaces: bool,
+    ) -> bool {
+        maybe!(supports_workspaces);
 
-        let process = Command::new(cmd)
-            .envs(server_environment)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(&root_path)
-            // make sure the process is reaped on drop
-            .kill_on_drop(true)
-            .spawn();
+        let language_server = self;
 
-        let mut process = process?;
-
-        // TODO: do we need bufreader/writer here? or do we use async wrappers on unblock?
-        let writer = BufWriter::new(process.stdin.take().expect("Failed to open stdin"));
-        let reader = BufReader::new(process.stdout.take().expect("Failed to open stdout"));
-        let stderr = BufReader::new(process.stderr.take().expect("Failed to open stderr"));
-
-        let (server_rx, server_tx, initialize_notify, shutdown_flushed) =
-            Transport::start(reader, writer, stderr, id, name.clone());
-
-        let workspace_folders = root_uri
-            .clone()
-            .map(|root| vec![workspace_for_uri(root)])
-            .unwrap_or_default();
-
-        let client = Self {
-            id,
-            name,
-            _process: process,
-            server_tx,
-            request_counter: AtomicU64::new(0),
-            capabilities: OnceCell::new(),
-            file_operation_interest: OnceLock::new(),
-            config,
-            req_timeout,
-            root_path,
-            root_uri,
-            workspace_folders: Mutex::new(workspace_folders),
-            initialize_notify: initialize_notify.clone(),
-            shutdown_flushed,
+        let (workspace, workspace_is_cwd) = {
+            let (workspace, workspace_is_cwd) = helix_loader::find_workspace();
+            (stdx::path::normalize(workspace), workspace_is_cwd)
         };
 
-        Ok((client, server_rx, initialize_notify))
-    }
+        let root = workspace::find(
+            doc_path
+                .and_then(|x| x.parent().and_then(|x| x.to_str()))
+                .unwrap_or("."),
+            root_markers,
+            manual_roots,
+            &workspace,
+            workspace_is_cwd,
+        );
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn id(&self) -> LanguageServerId {
-        self.id
-    }
-
-    fn next_request_id(&self) -> jsonrpc::Id {
-        let id = self.request_counter.fetch_add(1, Ordering::Relaxed);
-        jsonrpc::Id::Num(id)
-    }
-
-    fn value_into_params(value: Value) -> jsonrpc::Params {
-        use jsonrpc::Params;
-
-        match value {
-            Value::Null => Params::None,
-            Value::Bool(_) | Value::Number(_) | Value::String(_) => Params::Array(vec![value]),
-            Value::Array(vec) => Params::Array(vec),
-            Value::Object(map) => Params::Map(map),
-        }
-    }
-
-    pub fn is_initialized(&self) -> bool {
-        self.capabilities.get().is_some()
-    }
-
-    pub fn capabilities(&self) -> &lsp::ServerCapabilities {
-        self.capabilities
-            .get()
-            .expect("language server not yet initialized!")
-    }
-
-    pub(crate) fn file_operations_intests(&self) -> &FileOperationsInterest {
-        self.file_operation_interest
-            .get_or_init(|| FileOperationsInterest::new(self.capabilities()))
-    }
-
-    /// Client has to be initialized otherwise this function panics
-    #[inline]
-    pub fn supports_feature(&self, feature: LanguageServerFeature) -> bool {
-        let capabilities = self.capabilities();
-
-        use lsp::*;
-        match feature {
-            LanguageServerFeature::Format => matches!(
-                capabilities.document_formatting_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::GotoDeclaration => matches!(
-                capabilities.declaration_provider,
-                Some(
-                    DeclarationCapability::Simple(true)
-                        | DeclarationCapability::RegistrationOptions(_)
-                        | DeclarationCapability::Options(_),
-                )
-            ),
-            LanguageServerFeature::GotoDefinition => matches!(
-                capabilities.definition_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::GotoTypeDefinition => matches!(
-                capabilities.type_definition_provider,
-                Some(
-                    TypeDefinitionProviderCapability::Simple(true)
-                        | TypeDefinitionProviderCapability::Options(_),
-                )
-            ),
-            LanguageServerFeature::GotoReference => matches!(
-                capabilities.references_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::GotoImplementation => matches!(
-                capabilities.implementation_provider,
-                Some(
-                    ImplementationProviderCapability::Simple(true)
-                        | ImplementationProviderCapability::Options(_),
-                )
-            ),
-            LanguageServerFeature::SignatureHelp => capabilities.signature_help_provider.is_some(),
-            LanguageServerFeature::Hover => matches!(
-                capabilities.hover_provider,
-                Some(HoverProviderCapability::Simple(true) | HoverProviderCapability::Options(_),)
-            ),
-            LanguageServerFeature::DocumentHighlight => matches!(
-                capabilities.document_highlight_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::Completion => capabilities.completion_provider.is_some(),
-            LanguageServerFeature::CodeAction => matches!(
-                capabilities.code_action_provider,
-                Some(
-                    CodeActionProviderCapability::Simple(true)
-                        | CodeActionProviderCapability::Options(_),
-                )
-            ),
-            LanguageServerFeature::DocumentLinks => capabilities.document_link_provider.is_some(),
-            LanguageServerFeature::WorkspaceCommand => {
-                capabilities.execute_command_provider.is_some()
-            }
-            LanguageServerFeature::DocumentSymbols => matches!(
-                capabilities.document_symbol_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::WorkspaceSymbols => matches!(
-                capabilities.workspace_symbol_provider,
-                Some(OneOf::Left(true) | OneOf::Right(_))
-            ),
-            LanguageServerFeature::Diagnostics => true, // there's no extra server capability
-            LanguageServerFeature::PullDiagnostics => capabilities.diagnostic_provider.is_some(),
-            LanguageServerFeature::RenameSymbol => matches!(
-                capabilities.rename_provider,
-                Some(OneOf::Left(true)) | Some(OneOf::Right(_))
-            ),
-            LanguageServerFeature::InlayHints => matches!(
-                capabilities.inlay_hint_provider,
-                Some(OneOf::Left(true) | OneOf::Right(InlayHintServerCapabilities::Options(_)))
-            ),
-            LanguageServerFeature::DocumentColors => matches!(
-                capabilities.color_provider,
-                Some(
-                    ColorProviderCapability::Simple(true)
-                        | ColorProviderCapability::ColorProvider(_)
-                        | ColorProviderCapability::Options(_)
-                )
-            ),
-            LanguageServerFeature::CallHierarchy => matches!(
-                capabilities.call_hierarchy_provider,
-                Some(
-                    CallHierarchyServerCapability::Simple(true)
-                        | CallHierarchyServerCapability::Options(_)
-                )
-            ),
-        }
-    }
-
-    pub fn offset_encoding(&self) -> OffsetEncoding {
-        self.capabilities()
-            .position_encoding
+        let root_uri = root
             .as_ref()
-            .and_then(|encoding| match encoding.as_str() {
-                "utf-8" => Some(OffsetEncoding::Utf8),
-                "utf-16" => Some(OffsetEncoding::Utf16),
-                "utf-32" => Some(OffsetEncoding::Utf32),
-                encoding => {
-                    log::error!("Server provided invalid position encoding {encoding}, defaulting to utf-16");
-                    None
-                },
+            .and_then(|root| Uri::from_file_path(root).ok());
+
+        if language_server.root_path == root.unwrap_or(workspace)
+            || root_uri.as_ref().is_some_and(|root_uri| {
+                language_server
+                    .workspace_folders
+                    .lock()
+                    .iter()
+                    .any(|workspace| &workspace.uri == root_uri)
             })
-            .unwrap_or_default()
-    }
+        {
+            // Workspace URI is already registered so we can use this client
+            return true;
+        }
 
-    pub fn config(&self) -> Option<&Value> {
-        self.config.as_ref()
-    }
+        // TODO: Can move to top? Or even handle at callsite instead?
+        // This server definitely doesn't support multiple workspace; no need to check capabilities
+        if !supports_workspaces {
+            return false;
+        }
 
-    pub async fn workspace_folders(
-        &self,
-    ) -> parking_lot::MutexGuard<'_, Vec<lsp::WorkspaceFolder>> {
-        self.workspace_folders.lock()
-    }
+        // TODO: Move to main loop?
+        let Some(capabilities) = Some(&language_server.has_feature) else {
+            let language_server = Arc::clone(language_server);
+            // Initialization hasn't finished yet; deal with this new root later.
+            //
+            // TODO:
+            // In the edge-case that a **new root** is added for an LSP that **doesn't
+            // support workspace_folders** before initaliation is finished the new roots are
+            // ignored.
+            //
+            // That particular edge-case would require retroactively spawning new LSP
+            // clients and therefore also require us to retroactively update the corresponding
+            // documents LSP client handle. It's doable but a pretty weird edge-case so let's
+            // wait and see if anyone ever runs into it.
+            tokio::spawn(async move {
+                // language_server.initialize_notify.notified().await;
 
-    /// Execute a RPC request on the language server.
-    fn call<R: lsp::request::Request>(
-        &self,
-        params: R::Params,
-    ) -> impl Future<Output = Result<R::Result>>
-    where
-        R::Params: serde::Serialize,
-    {
-        self.call_with_ref::<R>(&params)
-    }
-
-    fn call_with_ref<R: lsp::request::Request>(
-        &self,
-        params: &R::Params,
-    ) -> impl Future<Output = Result<R::Result>>
-    where
-        R::Params: serde::Serialize,
-    {
-        self.call_with_timeout::<R>(params, self.req_timeout)
-    }
-
-    fn call_with_timeout<R: lsp::request::Request>(
-        &self,
-        params: &R::Params,
-        timeout_secs: u64,
-    ) -> impl Future<Output = Result<R::Result>>
-    where
-        R::Params: serde::Serialize,
-    {
-        let server_tx = self.server_tx.clone();
-        let id = self.next_request_id();
-
-        // It's important that this is not part of the future so that it gets executed right away
-        // and the request order stays consistent.
-        let rx = serde_json::to_value(params)
-            .map_err(Error::from)
-            .and_then(|params| {
-                let request = jsonrpc::MethodCall {
-                    jsonrpc: Some(jsonrpc::Version::V2),
-                    id: id.clone(),
-                    method: R::METHOD.to_string(),
-                    params: Self::value_into_params(params),
-                };
-                let (tx, rx) = channel::<Result<Value>>(1);
-                server_tx
-                    .send(Payload::Request {
-                        chan: tx,
-                        value: request,
-                    })
-                    .map_err(|e| Error::Other(e.into()))?;
-                Ok(rx)
+                if let Some(workspace_folders_caps) = language_server
+                    .capabilities()
+                    .workspace
+                    .as_ref()
+                    .and_then(|cap| cap.workspace_folders.as_ref())
+                    .filter(|cap| cap.supported.unwrap_or(false))
+                {
+                    language_server.add_workspace_folder(
+                        root_uri,
+                        workspace_folders_caps.change_notifications.as_ref(),
+                    );
+                }
             });
 
-        async move {
-            use std::time::Duration;
-            use tokio::time::timeout;
-            // TODO: delay other calls until initialize success
-            timeout(Duration::from_secs(timeout_secs), rx?.recv())
-                .await
-                .map_err(|_| Error::Timeout(id))? // return Timeout
-                .ok_or(Error::StreamClosed)?
-                .and_then(|value| serde_json::from_value(value).map_err(Into::into))
+            return true;
+        };
+
+        if let Some(workspace_folders_caps) = language_server
+            .capabilities()
+            .workspace
+            .as_ref()
+            .and_then(|cap| cap.workspace_folders.as_ref())
+            .filter(|cap| cap.supported.unwrap_or(false))
+        {
+            language_server.add_workspace_folder(
+                root_uri,
+                workspace_folders_caps.change_notifications.as_ref(),
+            );
+            true
+        } else {
+            // The server doesn't support multi workspaces; we need a new client.
+            false
         }
+    }
+
+    /// Send a request to the language server.
+    #[inline]
+    fn request(&self, Request { method, params }: Request) -> Id {
+        let language_server = self;
+
+        let id = language_server.connection.next_id();
+
+        let message = EditorMessage::Request {
+            id: id.clone(),
+            method,
+            params,
+
+            sender: None,
+            token: None,
+        };
+
+        // TODO: Return error? Only errors when the channel is closed
+        // or dropped.
+        _ = language_server.to_language_server.send(message);
+
+        id
+    }
+
+    /// Send a request to the language server and send the result back via `sender`.
+    #[inline]
+    #[must_use]
+    fn request_with_result(
+        &self,
+        Request { method, params }: Request,
+    ) -> (Id, UnboundedReceiver<Results>) {
+        let language_server = self;
+
+        let id = language_server.connection.next_id();
+
+        let (sender, results) = tokio::sync::mpsc::unbounded_channel();
+
+        let message = EditorMessage::Request {
+            id: id.clone(),
+            method,
+            params,
+
+            sender: Some(sender),
+            token: None,
+        };
+
+        _ = language_server.to_language_server.send(message);
+
+        (id, results)
+    }
+
+    // TODO: Need to add some more defensive checks to make sure that the token being
+    // sent is the same one passed in.
+    //
+    /// Send a request to the language server and get the results back via a stream.
+    #[inline]
+    #[must_use]
+    #[expect(unused)]
+    fn request_with_partial_results(
+        &self,
+        Request { method, params }: Request,
+        token: ProgressToken,
+    ) -> (Id, UnboundedReceiverStream<Results>) {
+        let language_server = self;
+
+        let id = language_server.connection.next_id();
+
+        let (sender, results) = tokio::sync::mpsc::unbounded_channel();
+
+        let message = EditorMessage::Request {
+            id: id.clone(),
+            method,
+            params,
+
+            sender: Some(sender),
+            token: Some(token),
+        };
+
+        _ = language_server.to_language_server.send(message);
+
+        (id, UnboundedReceiverStream::new(results))
+    }
+
+    #[inline]
+    pub fn cancel(&self, id: Id) {
+        let language_server = self;
+
+        language_server.remove_pending_request(&id);
+
+        let params = CancelParams { id: id.into() };
+        let notification = Notification::with_params::<Cancel>(params);
+
+        language_server.notify(notification);
     }
 
     /// Send a RPC notification to the language server.
-    pub fn notify<R: lsp::notification::Notification>(&self, params: R::Params)
-    where
-        R::Params: serde::Serialize,
-    {
-        let server_tx = self.server_tx.clone();
+    #[inline]
+    pub fn notify(&self, Notification { method, params }: Notification) {
+        let to_language_server = &self.to_language_server;
 
-        let params = match serde_json::to_value(params) {
-            Ok(params) => params,
-            Err(err) => {
-                log::error!(
-                    "Failed to serialize params for notification '{}' for server '{}': {err}",
-                    R::METHOD,
-                    self.name,
-                );
-                return;
-            }
-        };
+        let message = EditorMessage::Notification { method, params };
 
-        let notification = jsonrpc::Notification {
-            jsonrpc: Some(jsonrpc::Version::V2),
-            method: R::METHOD.to_string(),
-            params: Self::value_into_params(params),
-        };
-
-        if let Err(err) = server_tx.send(Payload::Notification(notification)) {
-            log::error!(
-                "Failed to send notification '{}' to server '{}': {err}",
-                R::METHOD,
+        if let Err(err) = to_language_server.send(message) {
+            std::hint::cold_path();
+            error!(
+                "Failed to send notification to server '{}': {err}",
                 self.name
             );
         }
     }
 
     /// Reply to a language server RPC call.
-    pub fn reply(
-        &self,
-        id: jsonrpc::Id,
-        result: core::result::Result<Value, jsonrpc::Error>,
-    ) -> Result<()> {
-        use jsonrpc::{Failure, Output, Success, Version};
+    #[inline]
+    pub fn respond(&self, Response { id, result }: Response) -> Result<()> {
+        let to_language_server = self.to_language_server.clone();
 
-        let server_tx = self.server_tx.clone();
+        let message = EditorMessage::Response { id, result };
 
-        let output = match result {
-            Ok(result) => Output::Success(Success {
-                jsonrpc: Some(Version::V2),
-                id,
-                result,
-            }),
-            Err(error) => Output::Failure(Failure {
-                jsonrpc: Some(Version::V2),
-                id,
-                error,
-            }),
-        };
-
-        server_tx
-            .send(Payload::Response(output))
-            .map_err(|e| Error::Other(e.into()))?;
+        to_language_server
+            .send(message)
+            .map_err(|err| Error::Other(err.into()))?;
 
         Ok(())
     }
@@ -569,62 +949,75 @@ impl Client {
     // General messages
     // -------------------------------------------------------------------------------------------
 
-    pub(crate) async fn initialize(&self, enable_snippets: bool) -> Result<lsp::InitializeResult> {
-        if let Some(config) = &self.config {
-            log::info!("Using custom LSP config: {}", config);
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn initialize(&self, enable_snippets: bool) {
+        let language_server = self;
+
+        if let Some(config) = &language_server.config {
+            info!("Using custom LSP config: {config}");
         }
 
-        let goto = Some(lsp::GotoCapability {
-            dynamic_registration: Some(false),
-            link_support: Some(true),
-        });
-
-        #[allow(deprecated)]
-        let params = lsp::InitializeParams {
-            process_id: Some(std::process::id()),
-            workspace_folders: Some(self.workspace_folders.lock().clone()),
-            // root_path is obsolete, but some clients like pyright still use it so we specify both.
-            // clients will prefer _uri if possible
-            root_path: self.root_path.to_str().map(|path| path.to_owned()),
-            root_uri: self.root_uri.clone(),
-            initialization_options: self.config.clone(),
-            capabilities: lsp::ClientCapabilities {
-                workspace: Some(lsp::WorkspaceClientCapabilities {
+        let params = InitializeParams {
+            // TODO: Look to see if this is correct.
+            #[expect(clippy::cast_possible_wrap)]
+            process_id: Some(std::process::id() as i32),
+            // NOTE:
+            // `root_path` is deprecated; some clients like
+            // `pyright` still use it, so we specify both.
+            #[expect(deprecated)]
+            root_path: language_server
+                .root_path
+                .to_str()
+                .map(|path| RootPath::String(path.to_owned())),
+            #[expect(deprecated)]
+            root_uri: language_server.root_uri.clone(),
+            workspace_folders_initialize_params: WorkspaceFoldersInitializeParams {
+                workspace_folders: Some(WorkspaceFolders::WorkspaceFolderList(
+                    language_server.workspace_folders.lock().clone(),
+                )),
+            },
+            initialization_options: language_server.config.clone(),
+            capabilities: ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
                     configuration: Some(true),
-                    did_change_configuration: Some(lsp::DynamicRegistrationClientCapabilities {
+                    did_change_configuration: Some(DidChangeConfigurationClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
                     workspace_folders: Some(true),
                     apply_edit: Some(true),
-                    symbol: Some(lsp::WorkspaceSymbolClientCapabilities {
+                    symbol: Some(WorkspaceSymbolClientCapabilities {
                         dynamic_registration: Some(false),
-                        symbol_kind: Some(lsp::SymbolKindCapability {
-                            value_set: Some(lsp::SymbolKind::all()),
+                        symbol_kind: Some(ClientSymbolKindOptions {
+                            value_set: Some(SymbolKind::all()),
                         }),
                         ..Default::default()
                     }),
-                    execute_command: Some(lsp::DynamicRegistrationClientCapabilities {
+                    execute_command: Some(ExecuteCommandClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
-                    inlay_hint: Some(lsp::InlayHintWorkspaceClientCapabilities {
+                    inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
                         refresh_support: Some(false),
                     }),
-                    workspace_edit: Some(lsp::WorkspaceEditClientCapabilities {
+                    workspace_edit: Some(WorkspaceEditClientCapabilities {
                         document_changes: Some(true),
                         resource_operations: Some(vec![
-                            lsp::ResourceOperationKind::Create,
-                            lsp::ResourceOperationKind::Rename,
-                            lsp::ResourceOperationKind::Delete,
+                            ResourceOperationKind::Create,
+                            ResourceOperationKind::Rename,
+                            ResourceOperationKind::Delete,
                         ]),
-                        failure_handling: Some(lsp::FailureHandlingKind::Abort),
+                        failure_handling: Some(FailureHandlingKind::Abort),
                         normalizes_line_endings: Some(false),
                         change_annotation_support: None,
+                        metadata_support: None,
+                        snippet_edit_support: None,
                     }),
-                    did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
+                    did_change_watched_files: Some(DidChangeWatchedFilesClientCapabilities {
                         dynamic_registration: Some(true),
                         relative_pattern_support: Some(true),
                     }),
-                    file_operations: Some(lsp::WorkspaceFileOperationsClientCapabilities {
+                    file_operations: Some(FileOperationClientCapabilities {
                         will_create: Some(true),
                         did_create: Some(true),
                         will_rename: Some(true),
@@ -633,16 +1026,16 @@ impl Client {
                         did_delete: Some(true),
                         ..Default::default()
                     }),
-                    diagnostic: Some(lsp::DiagnosticWorkspaceClientCapabilities {
+                    diagnostics: Some(DiagnosticWorkspaceClientCapabilities {
                         refresh_support: Some(true),
                     }),
                     ..Default::default()
                 }),
-                text_document: Some(lsp::TextDocumentClientCapabilities {
-                    completion: Some(lsp::CompletionClientCapabilities {
-                        completion_item: Some(lsp::CompletionItemCapability {
+                text_document: Some(TextDocumentClientCapabilities {
+                    completion: Some(CompletionClientCapabilities {
+                        completion_item: Some(ClientCompletionItemOptions {
                             snippet_support: Some(enable_snippets),
-                            resolve_support: Some(lsp::CompletionItemCapabilityResolveSupport {
+                            resolve_support: Some(ClientCompletionItemResolveOptions {
                                 properties: vec![
                                     String::from("documentation"),
                                     String::from("detail"),
@@ -651,249 +1044,303 @@ impl Client {
                             }),
                             insert_replace_support: Some(true),
                             deprecated_support: Some(true),
-                            tag_support: Some(lsp::TagSupport {
-                                value_set: vec![lsp::CompletionItemTag::DEPRECATED],
+                            tag_support: Some(CompletionItemTagOptions {
+                                value_set: vec![CompletionItemTag::Deprecated],
                             }),
                             ..Default::default()
                         }),
-                        completion_item_kind: Some(lsp::CompletionItemKindCapability {
-                            value_set: Some(lsp::CompletionItemKind::all()),
+                        completion_item_kind: Some(ClientCompletionItemOptionsKind {
+                            value_set: Some(CompletionItemKind::all()),
                         }),
                         context_support: Some(true),
                         ..Default::default()
                     }),
-                    synchronization: Some(lsp::TextDocumentSyncClientCapabilities {
+                    synchronization: Some(TextDocumentSyncClientCapabilities {
                         did_save: Some(true),
                         ..Default::default()
                     }),
-                    declaration: goto,
-                    definition: goto,
-                    type_definition: goto,
-                    implementation: goto,
-                    color_provider: Some(lsp::DocumentColorClientCapabilities {
+                    declaration: Some(DeclarationClientCapabilities {
+                        dynamic_registration: Some(false),
+                        link_support: Some(true),
+                    }),
+                    definition: Some(DefinitionClientCapabilities {
+                        dynamic_registration: Some(false),
+                        link_support: Some(true),
+                    }),
+                    type_definition: Some(TypeDefinitionClientCapabilities {
+                        dynamic_registration: Some(false),
+                        link_support: Some(true),
+                    }),
+                    implementation: Some(ImplementationClientCapabilities {
+                        dynamic_registration: Some(false),
+                        link_support: Some(true),
+                    }),
+                    color_provider: Some(DocumentColorClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
-                    hover: Some(lsp::HoverClientCapabilities {
-                        // if not specified, rust-analyzer returns plaintext marked as markdown but
-                        // badly formatted.
-                        content_format: Some(vec![lsp::MarkupKind::Markdown]),
+                    hover: Some(HoverClientCapabilities {
+                        // If not specified, `rust-analyzer` returns plaintext
+                        // marked as Markdown, but badly formatted.
+                        content_format: Some(vec![MarkupKind::Markdown]),
                         ..Default::default()
                     }),
-                    signature_help: Some(lsp::SignatureHelpClientCapabilities {
-                        signature_information: Some(lsp::SignatureInformationSettings {
-                            documentation_format: Some(vec![lsp::MarkupKind::Markdown]),
-                            parameter_information: Some(lsp::ParameterInformationSettings {
-                                label_offset_support: Some(true),
-                            }),
+                    signature_help: Some(SignatureHelpClientCapabilities {
+                        signature_information: Some(ClientSignatureInformationOptions {
+                            documentation_format: Some(vec![MarkupKind::Markdown]),
+                            parameter_information: Some(
+                                ClientSignatureParameterInformationOptions {
+                                    label_offset_support: Some(true),
+                                },
+                            ),
                             active_parameter_support: Some(true),
+                            no_active_parameter_support: None,
                         }),
                         ..Default::default()
                     }),
-                    rename: Some(lsp::RenameClientCapabilities {
+                    rename: Some(RenameClientCapabilities {
                         dynamic_registration: Some(false),
                         prepare_support: Some(true),
                         prepare_support_default_behavior: None,
                         honors_change_annotations: Some(false),
                     }),
-                    formatting: Some(lsp::DocumentFormattingClientCapabilities {
+                    formatting: Some(DocumentFormattingClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
-                    code_action: Some(lsp::CodeActionClientCapabilities {
-                        code_action_literal_support: Some(lsp::CodeActionLiteralSupport {
-                            code_action_kind: lsp::CodeActionKindLiteralSupport {
-                                value_set: [
-                                    lsp::CodeActionKind::EMPTY,
-                                    lsp::CodeActionKind::QUICKFIX,
-                                    lsp::CodeActionKind::REFACTOR,
-                                    lsp::CodeActionKind::REFACTOR_EXTRACT,
-                                    lsp::CodeActionKind::REFACTOR_INLINE,
-                                    lsp::CodeActionKind::REFACTOR_REWRITE,
-                                    lsp::CodeActionKind::SOURCE,
-                                    lsp::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
-                                    lsp::CodeActionKind::SOURCE_FIX_ALL,
-                                ]
-                                .iter()
-                                .map(|kind| kind.as_str().to_string())
-                                .collect(),
+                    code_action: Some(CodeActionClientCapabilities {
+                        code_action_literal_support: Some(ClientCodeActionLiteralOptions {
+                            code_action_kind: ClientCodeActionKindOptions {
+                                value_set: vec![
+                                    CodeActionKind::Empty,
+                                    CodeActionKind::QuickFix,
+                                    CodeActionKind::Refactor,
+                                    CodeActionKind::RefactorExtract,
+                                    CodeActionKind::RefactorInline,
+                                    CodeActionKind::RefactorRewrite,
+                                    CodeActionKind::Source,
+                                    CodeActionKind::SourceOrganizeImports,
+                                    CodeActionKind::SourceFixAll,
+                                ],
                             },
                         }),
                         is_preferred_support: Some(true),
                         disabled_support: Some(true),
                         data_support: Some(true),
-                        resolve_support: Some(CodeActionCapabilityResolveSupport {
+                        resolve_support: Some(ClientCodeActionResolveOptions {
                             properties: vec!["edit".to_owned(), "command".to_owned()],
                         }),
                         ..Default::default()
                     }),
-                    diagnostic: Some(lsp::DiagnosticClientCapabilities {
+                    diagnostic: Some(DiagnosticClientCapabilities {
                         dynamic_registration: Some(false),
                         related_document_support: Some(true),
-                    }),
-                    publish_diagnostics: Some(lsp::PublishDiagnosticsClientCapabilities {
-                        version_support: Some(true),
-                        tag_support: Some(lsp::TagSupport {
-                            value_set: vec![
-                                lsp::DiagnosticTag::UNNECESSARY,
-                                lsp::DiagnosticTag::DEPRECATED,
-                            ],
-                        }),
                         ..Default::default()
                     }),
-                    inlay_hint: Some(lsp::InlayHintClientCapabilities {
+                    publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
+                        version_support: Some(true),
+                        diagnostics_capabilities: DiagnosticsCapabilities {
+                            tag_support: Some(ClientDiagnosticsTagOptions {
+                                value_set: vec![
+                                    DiagnosticTag::Unnecessary,
+                                    DiagnosticTag::Deprecated,
+                                ],
+                            }),
+                            ..Default::default()
+                        },
+                    }),
+                    inlay_hint: Some(InlayHintClientCapabilities {
                         dynamic_registration: Some(false),
                         resolve_support: None,
                     }),
-                    document_link: Some(lsp::DocumentLinkClientCapabilities {
+                    document_link: Some(DocumentLinkClientCapabilities {
                         dynamic_registration: Some(false),
                         tooltip_support: Some(false),
                     }),
-                    call_hierarchy: Some(lsp::DynamicRegistrationClientCapabilities {
+                    call_hierarchy: Some(CallHierarchyClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
-                    document_symbol: Some(lsp::DocumentSymbolClientCapabilities {
+                    document_symbol: Some(DocumentSymbolClientCapabilities {
                         dynamic_registration: Some(false),
-                        symbol_kind: Some(lsp::SymbolKindCapability {
-                            value_set: Some(lsp::SymbolKind::all()),
+                        symbol_kind: Some(ClientSymbolKindOptions {
+                            value_set: Some(SymbolKind::all()),
                         }),
                         hierarchical_document_symbol_support: Some(false),
                         ..Default::default()
                     }),
                     ..Default::default()
                 }),
-                window: Some(lsp::WindowClientCapabilities {
-                    show_message: Some(lsp::ShowMessageRequestClientCapabilities {
-                        message_action_item: Some(lsp::MessageActionItemCapabilities {
+                window: Some(WindowClientCapabilities {
+                    show_message: Some(ShowMessageRequestClientCapabilities {
+                        message_action_item: Some(ClientShowMessageActionItemOptions {
                             additional_properties_support: Some(true),
                         }),
                     }),
                     work_done_progress: Some(true),
-                    show_document: Some(lsp::ShowDocumentClientCapabilities { support: true }),
+                    show_document: Some(ShowDocumentClientCapabilities { support: true }),
                 }),
-                general: Some(lsp::GeneralClientCapabilities {
+                general: Some(GeneralClientCapabilities {
+                    // NOTE:
+                    // Order matters here; server looks at each element in
+                    // order until it finds one it supports; support `utf-8`
+                    // first.
                     position_encodings: Some(vec![
                         PositionEncodingKind::UTF8,
-                        PositionEncodingKind::UTF32,
                         PositionEncodingKind::UTF16,
+                        PositionEncodingKind::UTF32,
                     ]),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
             trace: None,
-            client_info: Some(lsp::ClientInfo {
+            client_info: Some(ClientInfo {
                 name: String::from("helix"),
                 version: Some(String::from(VERSION_AND_GIT_HASH)),
             }),
             locale: None, // TODO
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
         };
 
-        self.call::<lsp::request::Initialize>(params).await
+        let request = Request::with_params::<InitializeRequest>(params);
+
+        language_server.request(request);
     }
 
-    pub async fn shutdown(&self) -> Result<()> {
-        self.call::<lsp::request::Shutdown>(()).await
+    #[cold]
+    pub fn shutdown(&self) {
+        let language_server = self;
+        let request = Request::new::<ShutdownRequest>();
+        language_server.request(request);
     }
 
+    #[cold]
     pub fn exit(&self) {
-        self.notify::<lsp::notification::Exit>(())
+        let language_server = self;
+        let notification = Notification::new::<ExitNotification>();
+        language_server.notify(notification);
     }
 
-    /// Tries to shut down the language server but returns
-    /// early if server responds with an error.
-    pub async fn shutdown_and_exit(&self) -> Result<()> {
-        self.shutdown().await?;
-        self.exit();
-        Ok(())
-    }
-
-    /// Sends the LSP shutdown request followed immediately by the exit
-    /// notification, without waiting for the shutdown response (fire-and-forget).
-    /// The server receives both in order and exits on its own; any late shutdown
-    /// response is discarded. Quitting therefore never blocks on a slow server
-    /// (e.g. gopls flushing ~1k log messages before it would answer `shutdown`).
-    ///
-    /// The child process is not waited on here: it is killed by `kill_on_drop`
-    /// when this `Client` is dropped. `close_language_servers` first gives a short
-    /// grace window so the `exit` reaches stdin and well-behaved servers can begin
-    /// exiting before the kill.
+    // TODO: This is not spec compliant (spec says to wait to receive shutdown
+    // response); need to see why this exists.
+    //
+    // Sends the LSP shutdown request followed immediately by the exit
+    // notification, without waiting for the shutdown response (fire-and-forget):
+    //
+    // The server receives both in order and exits on its own; any late shutdown
+    // response is discarded. Quitting therefore never blocks on a slow server
+    // (e.g. gopls flushing ~1k log messages before it would answer `shutdown`).
+    //
+    // The child process is not waited on here: it is killed by `kill_on_drop`
+    // when this `Client` is dropped. `close_language_servers` first gives a short
+    // grace window so the `exit` reaches stdin and well-behaved servers can begin
+    // exiting before the kill.
+    #[cold]
     pub fn force_shutdown(&self) {
-        let request = jsonrpc::MethodCall {
-            jsonrpc: Some(jsonrpc::Version::V2),
-            id: self.next_request_id(),
-            method: <lsp::request::Shutdown as lsp::request::Request>::METHOD.to_string(),
-            params: jsonrpc::Params::None,
-        };
-        // The response receiver is dropped immediately; we do not wait for a reply.
-        let (chan, _) = tokio::sync::mpsc::channel(1);
-        let _ = self.server_tx.send(Payload::Request {
-            chan,
-            value: request,
-        });
-        self.exit();
+        let langauage_server = self;
+        langauage_server.shutdown();
+        langauage_server.exit();
     }
 
-    /// Resolves once the `exit` notification has been written to the server's stdin
-    /// (i.e. helix's *outbound* write completed — independent of how slow the server
-    /// is, since it doesn't wait for any server response).
+    // TODO: Don't this we need this any more?
+    // Resolves once the `exit` notification has been written to the server's stdin
+    // (i.e. helix's *outbound* write completed — independent of how slow the server
+    // is, since it doesn't wait for any server response).
     pub async fn wait_shutdown_flushed(&self) {
-        self.shutdown_flushed.notified().await;
+        // self.shutdown_flushed.notified().await;
+        todo!()
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Workspace
-    // -------------------------------------------------------------------------------------------
-
+    #[inline]
     pub fn did_change_configuration(&self, settings: Value) {
-        self.notify::<lsp::notification::DidChangeConfiguration>(
-            lsp::DidChangeConfigurationParams { settings },
-        )
+        let language_server = self;
+        let params = DidChangeConfigurationParams { settings };
+        let notification = Notification::with_params::<DidChangeConfigurationNotification>(params);
+        language_server.notify(notification);
     }
 
+    #[inline]
     pub fn did_change_workspace(&self, added: Vec<WorkspaceFolder>, removed: Vec<WorkspaceFolder>) {
-        self.notify::<DidChangeWorkspaceFolders>(DidChangeWorkspaceFoldersParams {
+        debug_assert!(!added.is_empty() && !removed.is_empty());
+        maybe!(added.is_empty());
+        maybe!(removed.is_empty());
+
+        let language_server = self;
+
+        let params = DidChangeWorkspaceFoldersParams {
             event: WorkspaceFoldersChangeEvent { added, removed },
-        })
+        };
+        let notification =
+            Notification::with_params::<DidChangeWorkspaceFoldersNotification>(params);
+
+        language_server.notify(notification);
     }
 
-    fn file_operation_uri(path: &Path, is_dir: bool) -> Option<String> {
+    #[inline]
+    fn file_operation_uri(path: &Path, is_dir: bool) -> Option<Uri> {
         let url = if is_dir {
-            Url::from_directory_path(path)
+            Uri::from_directory_path(path).ok()?
         } else {
-            Url::from_file_path(path)
+            Uri::from_file_path(path).ok()?
         };
-        Some(url.ok()?.to_string())
+
+        Some(url)
     }
 
     pub fn will_create(
         &self,
         path: &Path,
         is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        let capabilities = self.file_operations_intests();
+    ) -> Option<impl Future<Output = Result<Option<Box<WorkspaceEdit>>>>> {
+        debug_assert!(!path.exists());
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
         if !capabilities.will_create.has_interest(path, is_dir) {
             return None;
         }
 
-        let files = vec![lsp::FileCreate {
+        let files = vec![FileCreate {
             uri: Self::file_operation_uri(path, is_dir)?,
         }];
-        Some(self.call_with_timeout::<lsp::request::WillCreateFiles>(
-            &lsp::CreateFilesParams { files },
-            5,
-        ))
+        let params = CreateFilesParams { files };
+        let request = Request::with_params::<WillCreateFilesRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::WillCreateFiles(WillCreateFilesResult(result)))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn did_create(&self, path: &Path, is_dir: bool) -> Option<()> {
-        let capabilities = self.file_operations_intests();
+        debug_assert!(path.exists());
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
         if !capabilities.did_create.has_interest(path, is_dir) {
             return None;
         }
 
-        let files = vec![lsp::FileCreate {
+        let files = vec![FileCreate {
             uri: Self::file_operation_uri(path, is_dir)?,
         }];
-        self.notify::<lsp::notification::DidCreateFiles>(lsp::CreateFilesParams { files });
+        let params = CreateFilesParams { files };
+        let notification = Notification::with_params::<DidCreateFilesNotification>(params);
+
+        language_server.notify(notification);
+
         Some(())
     }
 
@@ -902,32 +1349,61 @@ impl Client {
         old_path: &Path,
         new_path: &Path,
         is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        let capabilities = self.file_operations_intests();
+    ) -> Option<impl Future<Output = Result<Option<Box<WorkspaceEdit>>>>> {
+        debug_assert_ne!(new_path, old_path);
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
         if !capabilities.will_rename.has_interest(old_path, is_dir) {
             return None;
         }
-        let files = vec![lsp::FileRename {
+
+        let files = vec![FileRename {
             old_uri: Self::file_operation_uri(old_path, is_dir)?,
             new_uri: Self::file_operation_uri(new_path, is_dir)?,
         }];
-        Some(self.call_with_timeout::<lsp::request::WillRenameFiles>(
-            &lsp::RenameFilesParams { files },
-            5,
-        ))
+
+        let params = RenameFilesParams { files };
+        let request = Request::with_params::<WillRenameFilesRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::WillRenameFiles(WillRenameFilesResult(result)))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
-    pub fn did_rename(&self, old_path: &Path, new_path: &Path, is_dir: bool) -> Option<()> {
-        let capabilities = self.file_operations_intests();
-        if !capabilities.did_rename.has_interest(new_path, is_dir) {
+    pub fn did_rename(&self, old: &Path, new: &Path, is_dir: bool) -> Option<()> {
+        debug_assert_ne!(new, old);
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
+        if !capabilities.did_rename.has_interest(new, is_dir) {
             return None;
         }
 
-        let files = vec![lsp::FileRename {
-            old_uri: Self::file_operation_uri(old_path, is_dir)?,
-            new_uri: Self::file_operation_uri(new_path, is_dir)?,
+        let files = vec![FileRename {
+            old_uri: Self::file_operation_uri(old, is_dir)?,
+            new_uri: Self::file_operation_uri(new, is_dir)?,
         }];
-        self.notify::<lsp::notification::DidRenameFiles>(lsp::RenameFilesParams { files });
+        let params = RenameFilesParams { files };
+        let notification = Notification::with_params::<DidRenameFilesNotification>(params);
+
+        language_server.notify(notification);
+
         Some(())
     }
 
@@ -935,88 +1411,101 @@ impl Client {
         &self,
         path: &Path,
         is_dir: bool,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        let capabilities = self.file_operations_intests();
+    ) -> Option<impl Future<Output = Result<Option<Box<WorkspaceEdit>>>>> {
+        debug_assert!(path.exists());
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
         if !capabilities.will_delete.has_interest(path, is_dir) {
             return None;
         }
 
-        let files = vec![lsp::FileDelete {
+        let files = vec![FileDelete {
             uri: Self::file_operation_uri(path, is_dir)?,
         }];
-        Some(self.call_with_timeout::<lsp::request::WillDeleteFiles>(
-            &lsp::DeleteFilesParams { files },
-            5,
-        ))
+        let params = DeleteFilesParams { files };
+        let request = Request::with_params::<WillDeleteFilesRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::WillDeleteFiles(WillDeleteFilesResult(result)))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn did_delete(&self, path: &Path, is_dir: bool) -> Option<()> {
-        let capabilities = self.file_operations_intests();
+        debug_assert!(!path.exists());
+
+        let language_server = self;
+        let capabilities = language_server.file_operations_interest();
+
         if !capabilities.did_delete.has_interest(path, is_dir) {
             return None;
         }
 
-        let files = vec![lsp::FileDelete {
+        let files = vec![FileDelete {
             uri: Self::file_operation_uri(path, is_dir)?,
         }];
-        self.notify::<lsp::notification::DidDeleteFiles>(lsp::DeleteFilesParams { files });
+        let params = DeleteFilesParams { files };
+        let notification = Notification::with_params::<DidDeleteFilesNotification>(params);
+
+        language_server.notify(notification);
+
         Some(())
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Text document
-    // -------------------------------------------------------------------------------------------
+    pub fn text_document_did_open(&self, uri: Uri, version: i32, doc: &Rope, language_id: String) {
+        maybe!(doc.len_bytes() == 0);
 
-    pub fn text_document_did_open(
-        &self,
-        uri: lsp::Url,
-        version: i32,
-        doc: &Rope,
-        language_id: String,
-    ) {
-        self.notify::<lsp::notification::DidOpenTextDocument>(lsp::DidOpenTextDocumentParams {
-            text_document: lsp::TextDocumentItem {
+        let language_server = self;
+
+        let params = DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
                 uri,
-                language_id,
+                language_id: LanguageKind::from(language_id),
                 version,
                 text: String::from(doc),
             },
-        })
+        };
+        let notification = Notification::with_params::<DidOpenTextDocumentNotification>(params);
+
+        language_server.notify(notification)
     }
 
+    #[inline]
     pub fn changeset_to_changes(
         old_text: &Rope,
         new_text: &Rope,
         changeset: &ChangeSet,
         offset_encoding: OffsetEncoding,
-    ) -> Vec<lsp::TextDocumentContentChangeEvent> {
-        let mut iter = changeset.changes().iter().peekable();
-        let mut old_pos = 0;
-        let mut new_pos = 0;
-
-        let mut changes = Vec::new();
-
+    ) -> Vec<TextDocumentContentChangeEvent> {
         use crate::util::pos_to_lsp_pos;
         use helix_core::Operation::*;
 
-        // this is dumb. TextEdit describes changes to the initial doc (concurrent), but
+        // TRICKY: This is dumb.
+        //
+        // TextEdit describes changes to the initial doc (concurrent), but
         // TextDocumentContentChangeEvent describes a series of changes (sequential).
         // So S -> S1 -> S2, meaning positioning depends on the previous edits.
         //
         // Calculation is therefore a bunch trickier.
-
-        use helix_core::RopeSlice;
-        fn traverse(
-            pos: lsp::Position,
-            text: RopeSlice,
-            offset_encoding: OffsetEncoding,
-        ) -> lsp::Position {
-            let lsp::Position {
+        #[inline]
+        fn traverse(pos: Position, text: RopeSlice, offset_encoding: OffsetEncoding) -> Position {
+            let Position {
                 mut line,
                 mut character,
             } = pos;
 
             let mut chars = text.chars().peekable();
+
             while let Some(ch) = chars.next() {
                 // LSP only considers \n, \r or \r\n as line endings
                 if ch == '\n' || ch == '\r' {
@@ -1024,6 +1513,7 @@ impl Client {
                     if ch == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();
                     }
+
                     line += 1;
                     character = 0;
                 } else {
@@ -1034,16 +1524,24 @@ impl Client {
                     };
                 }
             }
-            lsp::Position { line, character }
+
+            Position { line, character }
         }
 
         let old_text = old_text.slice(..);
 
-        while let Some(change) = iter.next() {
+        let mut operations = changeset.changes().iter().peekable();
+        let mut changes = Vec::new();
+
+        let mut old_pos = 0;
+        let mut new_pos = 0;
+
+        while let Some(change) = operations.next() {
             let len = match change {
                 Delete(i) | Retain(i) => *i,
                 Insert(_) => 0,
             };
+
             let mut old_end = old_pos + len;
 
             match change {
@@ -1055,61 +1553,80 @@ impl Client {
                     let end = traverse(start, old_text.slice(old_pos..old_end), offset_encoding);
 
                     // deletion
-                    changes.push(lsp::TextDocumentContentChangeEvent {
-                        range: Some(lsp::Range::new(start, end)),
-                        text: "".to_string(),
-                        range_length: None,
-                    });
+                    changes.push(
+                        TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                            TextDocumentContentChangePartial {
+                                range: Range::new(start, end),
+                                #[expect(deprecated)]
+                                range_length: None,
+                                text: "".to_string(),
+                            },
+                        ),
+                    );
                 }
-                Insert(s) => {
+                Insert(text) => {
                     let start = pos_to_lsp_pos(new_text, new_pos, offset_encoding);
 
-                    new_pos += s.chars().count();
+                    new_pos += text.chars().count();
 
-                    // a subsequent delete means a replace, consume it
-                    let end = if let Some(Delete(len)) = iter.peek() {
-                        old_end = old_pos + len;
-                        let end =
-                            traverse(start, old_text.slice(old_pos..old_end), offset_encoding);
+                    // A subsequent delete means a replace, consume it
+                    let end = match operations.peek() {
+                        Some(Delete(len)) => {
+                            old_end = old_pos + len;
+                            let end =
+                                traverse(start, old_text.slice(old_pos..old_end), offset_encoding);
 
-                        iter.next();
+                            operations.next();
 
-                        // replacement
-                        end
-                    } else {
+                            // replacement
+                            end
+                        }
                         // insert
-                        start
+                        _ => start,
                     };
 
-                    changes.push(lsp::TextDocumentContentChangeEvent {
-                        range: Some(lsp::Range::new(start, end)),
-                        text: s.to_string(),
-                        range_length: None,
-                    });
+                    changes.push(
+                        TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                            TextDocumentContentChangePartial {
+                                range: Range::new(start, end),
+                                #[expect(deprecated)]
+                                range_length: None,
+                                text: text.to_string(),
+                            },
+                        ),
+                    );
                 }
             }
+
             old_pos = old_end;
         }
 
         changes
     }
 
+    // TODO: Really should be checking if server supports the capability before
+    // calling.
+    //
+    // `language_server.has_capability::<C: Capability>() -> bool { C::supports(&self.capabilities) }`?
+    // `language_server.has_capability(capability: LanguageServerCapability) -> bool { self.capabilities.contains(&capability) }`?
+    #[inline(always)]
     pub fn text_document_did_change(
         &self,
-        text_document: lsp::VersionedTextDocumentIdentifier,
+        text_document: VersionedTextDocumentIdentifier,
         old_text: &Rope,
         new_text: &Rope,
         changes: &ChangeSet,
     ) -> Option<()> {
-        let capabilities = self.capabilities.get().unwrap();
+        let language_server = self;
+        let capabilities = &language_server.capabilities();
 
+        // TODO: Still need capabilities?
         // Return early if the server does not support document sync.
         let sync_capabilities = match capabilities.text_document_sync {
             Some(
-                lsp::TextDocumentSyncCapability::Kind(kind)
-                | lsp::TextDocumentSyncCapability::Options(lsp::TextDocumentSyncOptions {
-                    change: Some(kind),
-                    ..
+                TextDocumentSync::Kind(kind)
+                | TextDocumentSync::Options(TextDocumentSyncOptions {
+                    change: Some(kind), ..
                 }),
             ) => kind,
             // None | SyncOptions { changes: None }
@@ -1117,716 +1634,1154 @@ impl Client {
         };
 
         let changes = match sync_capabilities {
-            lsp::TextDocumentSyncKind::FULL => {
-                vec![lsp::TextDocumentContentChangeEvent {
-                    // range = None -> whole document
-                    range: None,        //Some(Range)
-                    range_length: None, // u64 apparently deprecated
-                    text: new_text.to_string(),
-                }]
+            TextDocumentSyncKind::Full => {
+                vec![
+                    TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                        TextDocumentContentChangeWholeDocument {
+                            text: new_text.to_string(),
+                        },
+                    ),
+                ]
             }
-            lsp::TextDocumentSyncKind::INCREMENTAL => {
-                Self::changeset_to_changes(old_text, new_text, changes, self.offset_encoding())
-            }
-            lsp::TextDocumentSyncKind::NONE => return None,
-            kind => unimplemented!("{:?}", kind),
+            TextDocumentSyncKind::Incremental => Self::changeset_to_changes(
+                old_text,
+                new_text,
+                changes,
+                language_server.offset_encoding(),
+            ),
+            TextDocumentSyncKind::None => return None,
+            TextDocumentSyncKind::Custom(kind) => unimplemented!("{:?}", kind),
         };
 
-        self.notify::<lsp::notification::DidChangeTextDocument>(lsp::DidChangeTextDocumentParams {
+        let params = DidChangeTextDocumentParams {
             text_document,
             content_changes: changes,
-        });
+        };
+
+        let notification = Notification::with_params::<DidChangeTextDocumentNotification>(params);
+
+        language_server.notify(notification);
+
         Some(())
     }
 
-    pub fn text_document_did_close(&self, text_document: lsp::TextDocumentIdentifier) {
-        self.notify::<lsp::notification::DidCloseTextDocument>(lsp::DidCloseTextDocumentParams {
-            text_document,
-        })
+    pub fn text_document_did_close(&self, text_document: TextDocumentIdentifier) {
+        let language_server = self;
+        let params = DidCloseTextDocumentParams { text_document };
+        let notification = Notification::with_params::<DidCloseTextDocumentNotification>(params);
+        language_server.notify(notification);
     }
 
     // will_save / will_save_wait_until
 
     pub fn text_document_did_save(
         &self,
-        text_document: lsp::TextDocumentIdentifier,
+        text_document: TextDocumentIdentifier,
         text: &Rope,
     ) -> Option<()> {
-        let capabilities = self.capabilities.get().unwrap();
+        let language_server = self;
+        let capabilities = &language_server.capabilities();
 
         let include_text = match &capabilities.text_document_sync.as_ref()? {
-            lsp::TextDocumentSyncCapability::Options(lsp::TextDocumentSyncOptions {
-                save: options,
-                ..
-            }) => match options.as_ref()? {
-                lsp::TextDocumentSyncSaveOptions::Supported(true) => false,
-                lsp::TextDocumentSyncSaveOptions::SaveOptions(lsp::SaveOptions {
-                    include_text,
-                }) => include_text.unwrap_or(false),
-                lsp::TextDocumentSyncSaveOptions::Supported(false) => return None,
-            },
+            TextDocumentSync::Options(TextDocumentSyncOptions { save: options, .. }) => {
+                match options.as_ref()? {
+                    Save::Bool(true) => false,
+                    Save::SaveOptions(SaveOptions { include_text }) => {
+                        include_text.unwrap_or(false)
+                    }
+                    Save::Bool(false) => return None,
+                }
+            }
             // see: https://github.com/microsoft/language-server-protocol/issues/288
-            lsp::TextDocumentSyncCapability::Kind(..) => false,
+            TextDocumentSync::Kind(_) => false,
         };
 
-        self.notify::<lsp::notification::DidSaveTextDocument>(lsp::DidSaveTextDocumentParams {
+        let params = DidSaveTextDocumentParams {
             text_document,
             text: include_text.then_some(text.into()),
-        });
+        };
+        let notification = Notification::with_params::<DidSaveTextDocumentNotification>(params);
+
+        language_server.notify(notification);
+
         Some(())
     }
 
     pub fn completion(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-        context: lsp::CompletionContext,
-    ) -> Option<impl Future<Output = Result<Option<lsp::CompletionResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+        context: CompletionContext,
+    ) -> Option<impl Future<Output = Result<Option<CompletionResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support completion.
-        capabilities.completion_provider.as_ref()?;
+        if !language_server.supports_feature(LanguageServerFeature::Completion) {
+            return None;
+        }
 
-        let params = lsp::CompletionParams {
-            text_document_position: lsp::TextDocumentPositionParams {
+        let params = CompletionParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
             context: Some(context),
             // TODO: support these tokens by async receiving and updating the choice list
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams {
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
         };
+        let request = Request::with_params::<CompletionRequest>(params);
 
-        Some(self.call::<lsp::request::Completion>(params))
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::Completion(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn resolve_completion_item(
         &self,
-        completion_item: &lsp::CompletionItem,
-    ) -> impl Future<Output = Result<lsp::CompletionItem>> {
-        self.call_with_ref::<lsp::request::ResolveCompletionItem>(completion_item)
+        completion_item: Box<CompletionItem>,
+    ) -> impl Future<Output = Result<Box<CompletionItem>>> {
+        let language_server = self;
+
+        let request = Request::with_params::<ResolveCompletionItemRequest>(*completion_item);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::CompletionItem(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        }
     }
 
     pub fn resolve_code_action(
         &self,
-        code_action: &lsp::CodeAction,
-    ) -> Option<impl Future<Output = Result<lsp::CodeAction>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        code_action: Box<CodeAction>,
+    ) -> Option<impl Future<Output = Result<Box<CodeAction>>>> {
+        let language_server = self;
 
-        // Return early if the server does not support resolving code actions.
-        match capabilities.code_action_provider {
-            Some(lsp::CodeActionProviderCapability::Options(lsp::CodeActionOptions {
-                resolve_provider: Some(true),
-                ..
-            })) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::CodeAction) {
+            return None;
         }
 
-        Some(self.call_with_ref::<lsp::request::CodeActionResolveRequest>(code_action))
+        let request = Request::with_params::<CodeActionResolveRequest>(*code_action);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::CodeAction(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn text_document_signature_help(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<SignatureHelp>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<SignatureHelp>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support signature help.
-        capabilities.signature_help_provider.as_ref()?;
+        if !language_server.supports_feature(LanguageServerFeature::SignatureHelp) {
+            return None;
+        }
 
-        let params = lsp::SignatureHelpParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
+        let params = SignatureHelpParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
             context: None,
-            // lsp::SignatureHelpContext
+        };
+        let request = Request::with_params::<SignatureHelpRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::SignatureHelp(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
         };
 
-        Some(self.call::<lsp::request::SignatureHelpRequest>(params))
+        Some(result)
     }
 
     pub fn text_document_range_inlay_hints(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        range: lsp::Range,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::InlayHint>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<InlayHint>>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        match capabilities.inlay_hint_provider {
-            Some(
-                lsp::OneOf::Left(true)
-                | lsp::OneOf::Right(lsp::InlayHintServerCapabilities::Options(_)),
-            ) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::InlayHint) {
+            return None;
         }
 
-        let params = lsp::InlayHintParams {
+        let params = InlayHintParams {
             text_document,
             range,
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
+                partial_result_token: None,
+            },
         };
 
-        Some(self.call::<lsp::request::InlayHintRequest>(params))
+        let request = Request::with_params::<InlayHintRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::InlayHint(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn text_document_document_color(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Vec<lsp::ColorInformation>>>> {
-        self.capabilities.get().unwrap().color_provider.as_ref()?;
-        let params = lsp::DocumentColorParams {
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Vec<ColorInformation>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::Color) {
+            return None;
+        }
+
+        let params = DocumentColorParams {
             text_document,
-            work_done_progress_params: lsp::WorkDoneProgressParams {
+            work_done_progress_params: WorkDoneProgressParams {
                 work_done_token: work_done_token.clone(),
             },
-            partial_result_params: helix_lsp_types::PartialResultParams {
+            partial_result_params: PartialResultParams {
                 partial_result_token: work_done_token,
             },
         };
 
-        Some(self.call::<lsp::request::DocumentColor>(params))
+        let request = Request::with_params::<DocumentColorRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        // When dealing with partial results, it might be better to return an
+        // `impl Stream<Item = Results>`. `UnboundedReceiverStream::new(results)`
+        // (where `results` would be an `UnboundedReceiver`) would be how to create
+        // one. Can also use the `async_stream` crate and its `stream!` macro.
+        //
+        // This would move the below logic of checking for results to the caller.
+        // `Results` would also carry some `Partial` variants, or perhaps a type
+        // that wraps all possible return types, where those are then matched on.
+        //
+        // If we had `async gen`, this would be extremely simple to implement.
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentColor(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn text_document_document_link(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::DocumentLink>>>>> {
-        if !self.supports_feature(LanguageServerFeature::DocumentLinks) {
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<DocumentLink>>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::DocumentLink) {
             return None;
         }
 
-        let params = lsp::DocumentLinkParams {
+        let params = DocumentLinkParams {
             text_document,
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams::default(),
         };
 
-        Some(self.call::<lsp::request::DocumentLinkRequest>(params))
+        let request = Request::with_params::<DocumentLinkRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentLink(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn resolve_document_link(
-        &self,
-        params: lsp::DocumentLink,
-    ) -> Option<impl Future<Output = Result<lsp::DocumentLink>>> {
-        if !self.supports_feature(LanguageServerFeature::DocumentLinks) {
+        self: &Arc<Self>,
+        params: DocumentLink,
+    ) -> Option<impl Future<Output = Result<DocumentLink>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::DocumentLink) {
             return None;
         }
 
-        Some(self.call::<lsp::request::DocumentLinkResolve>(params))
+        let request = Request::with_params::<DocumentLinkResolveRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentLinkResolve(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn text_document_hover(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::Hover>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Hover>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support hover.
-        match capabilities.hover_provider {
-            Some(
-                lsp::HoverProviderCapability::Simple(true)
-                | lsp::HoverProviderCapability::Options(_),
-            ) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::Hover) {
+            return None;
         }
 
-        let params = lsp::HoverParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            // lsp::SignatureHelpContext
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
         };
 
-        Some(self.call::<lsp::request::HoverRequest>(params))
+        let request = Request::with_params::<HoverRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::Hover(result))) => Ok(result),
+                Err(_) => Err(Error::Timeout(id)),
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     // formatting
 
     pub fn text_document_formatting(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        options: lsp::FormattingOptions,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::TextEdit>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        options: FormattingOptions,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<TextEdit>>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support formatting.
-        match capabilities.document_formatting_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
-        };
+        if !language_server.supports_feature(LanguageServerFeature::DocumentFormatting) {
+            return None;
+        }
 
-        let options = self.get_merged_formatting_options(options);
+        let options = language_server.get_merged_formatting_options(options);
 
-        let params = lsp::DocumentFormattingParams {
+        let params = DocumentFormattingParams {
             text_document,
             options,
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
         };
 
-        Some(self.call::<lsp::request::Formatting>(params))
-    }
+        let request = Request::with_params::<DocumentFormattingRequest>(params);
 
-    pub fn text_document_range_formatting(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        range: lsp::Range,
-        options: lsp::FormattingOptions,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::TextEdit>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        let (id, mut results) = language_server.request_with_result(request);
 
-        // Return early if the server does not support range formatting.
-        match capabilities.document_range_formatting_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
-        };
-
-        let options = self.get_merged_formatting_options(options);
-
-        let params = lsp::DocumentRangeFormattingParams {
-            text_document,
-            range,
-            options,
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-        };
-
-        Some(self.call::<lsp::request::RangeFormatting>(params))
-    }
-
-    pub fn text_document_diagnostic(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        previous_result_id: Option<String>,
-    ) -> Option<impl Future<Output = Result<lsp::DocumentDiagnosticReportResult>>> {
-        let capabilities = self.capabilities();
-
-        // Return early if the server does not support pull diagnostic.
-        let identifier = match capabilities.diagnostic_provider.as_ref()? {
-            lsp::DiagnosticServerCapabilities::Options(cap) => cap.identifier.clone(),
-            lsp::DiagnosticServerCapabilities::RegistrationOptions(cap) => {
-                cap.diagnostic_options.identifier.clone()
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentFormatting(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
             }
         };
 
-        let params = lsp::DocumentDiagnosticParams {
+        Some(result)
+    }
+
+    pub fn text_document_range_formatting(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        options: FormattingOptions,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<TextEdit>>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::DocumentRangeFormatting) {
+            return None;
+        }
+
+        let options = self.get_merged_formatting_options(options);
+
+        let params = DocumentRangeFormattingParams {
+            text_document,
+            range,
+            options,
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+        };
+
+        let request = Request::with_params::<DocumentRangeFormattingRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                // TODO: Need to make this a newtype (among others) as this has
+                // a conflicting `From` impl with `DocumentFormatting`.
+                Ok(Some(Results::DocumentFormatting(result))) => Ok(result),
+                // TODO: Need to actually cancel the requests.
+                Err(_) => Err(Error::Timeout(id)),
+                // TODO: This is a variant that needs handling.
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn text_document_diagnostic(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        previous_result_id: Option<String>,
+    ) -> Option<impl Future<Output = Result<DocumentDiagnosticReport>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::Diagnostic) {
+            return None;
+        }
+
+        // Return early if the server does not support pull diagnostic.
+        // TODO: Still need capabilities?
+        let identifier = todo!()
+
+        // match capabilities.diagnostic_provider.as_ref()? {
+        //     DiagnosticProvider::DiagnosticOptions(cap) => cap.identifier.clone(),
+        //     DiagnosticProvider::DiagnosticRegistrationOptions(cap) => {
+        //         cap.diagnostic_options.identifier.clone()
+        //     }
+        // }
+
+        ;
+
+        let params = DocumentDiagnosticParams {
             text_document,
             identifier,
             previous_result_id,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
         };
 
-        Some(self.call::<lsp::request::DocumentDiagnosticRequest>(params))
+        let request = Request::with_params::<DocumentDiagnosticRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentDiagnosticReport(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn text_document_document_highlight(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::DocumentHighlight>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<DocumentHighlight>>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support document highlight.
-        match capabilities.document_highlight_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::DocumentHighlight) {
+            return None;
         }
 
-        let params = lsp::DocumentHighlightParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
+        let params = DocumentHighlightParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams {
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
         };
 
-        Some(self.call::<lsp::request::DocumentHighlightRequest>(params))
-    }
+        let request = Request::with_params::<DocumentHighlightRequest>(params);
 
-    fn goto_request<
-        T: lsp::request::Request<
-            Params = lsp::GotoDefinitionParams,
-            Result = Option<lsp::GotoDefinitionResponse>,
-        >,
-    >(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> impl Future<Output = Result<T::Result>> {
-        let params = lsp::GotoDefinitionParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
-                text_document,
-                position,
-            },
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams {
-                partial_result_token: None,
-            },
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::DocumentHighlight(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
         };
 
-        self.call::<T>(params)
+        Some(result)
     }
 
     pub fn goto_definition(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<DefinitionResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support goto-definition.
-        match capabilities.definition_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::GotoDefinition) {
+            return None;
         }
 
-        Some(self.goto_request::<lsp::request::GotoDefinition>(
-            text_document,
-            position,
-            work_done_token,
-        ))
-    }
-
-    pub fn goto_declaration(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        // Return early if the server does not support goto-declaration.
-        match capabilities.declaration_provider {
-            Some(
-                lsp::DeclarationCapability::Simple(true)
-                | lsp::DeclarationCapability::RegistrationOptions(_)
-                | lsp::DeclarationCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        Some(self.goto_request::<lsp::request::GotoDeclaration>(
-            text_document,
-            position,
-            work_done_token,
-        ))
-    }
-
-    pub fn goto_type_definition(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        // Return early if the server does not support goto-type-definition.
-        match capabilities.type_definition_provider {
-            Some(
-                lsp::TypeDefinitionProviderCapability::Simple(true)
-                | lsp::TypeDefinitionProviderCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        Some(self.goto_request::<lsp::request::GotoTypeDefinition>(
-            text_document,
-            position,
-            work_done_token,
-        ))
-    }
-
-    pub fn goto_implementation(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<lsp::GotoDefinitionResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        // Return early if the server does not support goto-definition.
-        match capabilities.implementation_provider {
-            Some(
-                lsp::ImplementationProviderCapability::Simple(true)
-                | lsp::ImplementationProviderCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        Some(self.goto_request::<lsp::request::GotoImplementation>(
-            text_document,
-            position,
-            work_done_token,
-        ))
-    }
-
-    pub fn goto_reference(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        include_declaration: bool,
-        work_done_token: Option<lsp::ProgressToken>,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::Location>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        // Return early if the server does not support goto-reference.
-        match capabilities.references_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
-        }
-
-        let params = lsp::ReferenceParams {
-            text_document_position: lsp::TextDocumentPositionParams {
+        let params = DefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
-            context: lsp::ReferenceContext {
-                include_declaration,
-            },
-            work_done_progress_params: lsp::WorkDoneProgressParams { work_done_token },
-            partial_result_params: lsp::PartialResultParams {
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
         };
 
-        Some(self.call::<lsp::request::References>(params))
+        let request = Request::with_params::<DefinitionRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::GotoDefinition(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn goto_declaration(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<DeclarationResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::GotoDeclaration) {
+            return None;
+        }
+
+        let params = DeclarationParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document,
+                position,
+            },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
+                partial_result_token: None,
+            },
+        };
+
+        let request = Request::with_params::<DeclarationRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::Declaration(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn goto_type_definition(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<TypeDefinitionResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::GotoTypeDefinition) {
+            return None;
+        }
+
+        let params = TypeDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document,
+                position,
+            },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
+                partial_result_token: None,
+            },
+        };
+
+        let request = Request::with_params::<TypeDefinitionRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::TypeDefinition(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn goto_implementation(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<ImplementationResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::GotoImplementation) {
+            return None;
+        }
+
+        let params = ImplementationParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document,
+                position,
+            },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
+                partial_result_token: None,
+            },
+        };
+
+        let request = Request::with_params::<ImplementationRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::Implementation(result))) => Ok(result),
+                Err(_) => {
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn goto_reference(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        include_declaration: bool,
+        work_done_token: Option<ProgressToken>,
+    ) -> Option<impl Future<Output = Result<Option<Vec<Location>>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        if !language_server.supports_feature(LanguageServerFeature::GotoReference) {
+            return None;
+        }
+
+        let params = ReferenceParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document,
+                position,
+            },
+            context: ReferenceContext {
+                include_declaration,
+            },
+            work_done_progress_params: WorkDoneProgressParams { work_done_token },
+            partial_result_params: PartialResultParams {
+                partial_result_token: None,
+            },
+        };
+
+        let request = Request::with_params::<ReferencesRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(Duration::from_secs(5), results.recv()).await {
+                Ok(Some(Results::References(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn document_symbols(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-    ) -> Option<impl Future<Output = Result<Option<lsp::DocumentSymbolResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+    ) -> Option<impl Future<Output = Result<Option<DocumentSymbolResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support document symbols.
-        match capabilities.document_symbol_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::DocumentSymbol) {
+            return None;
         }
 
-        let params = lsp::DocumentSymbolParams {
+        let params = DocumentSymbolParams {
             text_document,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
         };
 
-        Some(self.call::<lsp::request::DocumentSymbolRequest>(params))
+        let request = Request::with_params::<DocumentSymbolRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::DocumentSymbol(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn prepare_call_hierarchy(
         &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyItem>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        text_document: TextDocumentIdentifier,
+        position: Position,
+    ) -> Option<impl Future<Output = Result<Option<Vec<CallHierarchyItem>>>>> {
+        let language_server = self;
 
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::CallHierarchy) {
+            return None;
         }
 
-        let params = lsp::CallHierarchyPrepareParams {
-            text_document_position_params: lsp::TextDocumentPositionParams {
+        let params = CallHierarchyPrepareParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
         };
 
-        Some(self.call::<lsp::request::CallHierarchyPrepare>(params))
+        let request = Request::with_params::<CallHierarchyPrepareRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::CallHierarchyPrepare(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn call_hierarchy_incoming(
         &self,
-        item: lsp::CallHierarchyItem,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyIncomingCall>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        item: CallHierarchyItem,
+    ) -> Option<impl Future<Output = Result<Option<Vec<CallHierarchyIncomingCall>>>>> {
+        let language_server = self;
 
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::CallHierarchy) {
+            return None;
         }
 
-        let params = lsp::CallHierarchyIncomingCallsParams {
+        let params = CallHierarchyIncomingCallsParams {
             item,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
         };
 
-        Some(self.call::<lsp::request::CallHierarchyIncomingCalls>(params))
+        let request = Request::with_params::<CallHierarchyIncomingCallsRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::CallHierarchyIncomingCalls(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn call_hierarchy_outgoing(
         &self,
-        item: lsp::CallHierarchyItem,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        item: CallHierarchyItem,
+    ) -> Option<impl Future<Output = Result<Option<Vec<CallHierarchyOutgoingCall>>>>> {
+        let language_server = self;
 
-        match capabilities.call_hierarchy_provider {
-            Some(
-                lsp::CallHierarchyServerCapability::Simple(true)
-                | lsp::CallHierarchyServerCapability::Options(_),
-            ) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::CallHierarchy) {
+            return None;
         }
 
-        let params = lsp::CallHierarchyOutgoingCallsParams {
+        let params = CallHierarchyOutgoingCallsParams {
             item,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
         };
 
-        Some(self.call::<lsp::request::CallHierarchyOutgoingCalls>(params))
+        let request = Request::with_params::<CallHierarchyOutgoingCallsRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::CallHierarchyOutgoingCalls(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn prepare_rename(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-    ) -> Option<impl Future<Output = Result<Option<lsp::PrepareRenameResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+    ) -> Option<impl Future<Output = Result<Option<PrepareRenameResult>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        match capabilities.rename_provider {
-            Some(lsp::OneOf::Right(lsp::RenameOptions {
-                prepare_provider: Some(true),
-                ..
-            })) => (),
-            _ => return None,
+        if !language_server.supports_feature(LanguageServerFeature::Rename) {
+            return None;
         }
 
-        let params = lsp::TextDocumentPositionParams {
+        let params = TextDocumentPositionParams {
             text_document,
             position,
         };
 
-        Some(self.call::<lsp::request::PrepareRenameRequest>(params))
+        let request = Request::with_params::<PrepareRenameRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::PrepareRename(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
-    // empty string to get all symbols
     pub fn workspace_symbols(
-        &self,
+        self: &Arc<Self>,
+        // NOTE: Use an empty string to get all symbols.
         query: String,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceSymbolResponse>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+    ) -> Option<impl Future<Output = Result<Option<WorkspaceSymbolResponse>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the server does not support workspace symbols.
-        match capabilities.workspace_symbol_provider {
-            Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_)) => (),
-            _ => return None,
-        }
-
-        let params = lsp::WorkspaceSymbolParams {
-            query,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::WorkspaceSymbolRequest>(params))
-    }
-
-    pub fn code_actions(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        range: lsp::Range,
-        context: lsp::CodeActionContext,
-    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CodeActionOrCommand>>>>> {
-        let capabilities = self.capabilities.get().unwrap();
-
-        // Return early if the server does not support code actions.
-        match capabilities.code_action_provider {
-            Some(
-                lsp::CodeActionProviderCapability::Simple(true)
-                | lsp::CodeActionProviderCapability::Options(_),
-            ) => (),
-            _ => return None,
-        }
-
-        let params = lsp::CodeActionParams {
-            text_document,
-            range,
-            context,
-            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
-            partial_result_params: lsp::PartialResultParams::default(),
-        };
-
-        Some(self.call::<lsp::request::CodeActionRequest>(params))
-    }
-
-    pub fn rename_symbol(
-        &self,
-        text_document: lsp::TextDocumentIdentifier,
-        position: lsp::Position,
-        new_name: String,
-    ) -> Option<impl Future<Output = Result<Option<lsp::WorkspaceEdit>>>> {
-        if !self.supports_feature(LanguageServerFeature::RenameSymbol) {
+        if !language_server.supports_feature(LanguageServerFeature::WorkspaceSymbol) {
             return None;
         }
 
-        let params = lsp::RenameParams {
-            text_document_position: lsp::TextDocumentPositionParams {
+        let params = WorkspaceSymbolParams {
+            query,
+            ..Default::default()
+        };
+
+        let request = Request::with_params::<WorkspaceSymbolRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::WorkspaceSymbol(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    pub fn code_actions(
+        self: &Arc<Self>,
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        context: CodeActionContext,
+        // FIX:
+        // Return type appears to be wrong; based on the requests definition
+        // it should be `Option<Vec<Vec<CodeActionOrCommand>>>`, but is
+        // `Option<Vec<CodeActionOrCommand>>`
+    ) -> Option<impl Future<Output = Result<Option<Vec<CodeActionResponse>>>> + use<>> {
+        let language_server = Arc::clone(self);
+
+        // Return early if the server does not support code actions.
+        if !language_server.supports_feature(LanguageServerFeature::CodeAction) {
+            return None;
+        }
+
+        let params = CodeActionParams {
+            text_document,
+            range,
+            context,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        let request = Request::with_params::<CodeActionRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::CodeActionResponse(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
+    }
+
+    #[inline]
+    pub fn rename_symbol(
+        &self,
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        new_name: String,
+    ) -> Option<impl Future<Output = Result<Option<Box<WorkspaceEdit>>>>> {
+        let language_server = self;
+
+        if !language_server.supports_feature(LanguageServerFeature::Rename) {
+            return None;
+        }
+
+        let params = RenameParams {
+            text_document_position_params: TextDocumentPositionParams {
                 text_document,
                 position,
             },
             new_name,
-            work_done_progress_params: lsp::WorkDoneProgressParams {
+            work_done_progress_params: WorkDoneProgressParams {
                 work_done_token: None,
             },
         };
 
-        Some(self.call::<lsp::request::Rename>(params))
+        let request = Request::with_params::<RenameRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::Rename(RenameResult(result)))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
     pub fn command(
-        &self,
-        command: lsp::Command,
-    ) -> Option<impl Future<Output = Result<Option<Value>>>> {
-        let capabilities = self.capabilities.get().unwrap();
+        self: &Arc<Self>,
+        command: types::Command,
+    ) -> Option<impl Future<Output = Result<Option<Value>>> + use<>> {
+        let language_server = Arc::clone(self);
 
-        // Return early if the language server does not support executing commands.
-        capabilities.execute_command_provider.as_ref()?;
+        if !language_server.supports_feature(LanguageServerFeature::ExecuteCommand) {
+            return None;
+        }
 
-        let params = lsp::ExecuteCommandParams {
+        let params = ExecuteCommandParams {
             command: command.command,
-            arguments: command.arguments.unwrap_or_default(),
-            work_done_progress_params: lsp::WorkDoneProgressParams {
+            arguments: command.arguments,
+            work_done_progress_params: WorkDoneProgressParams {
                 work_done_token: None,
             },
         };
 
-        Some(self.call::<lsp::request::ExecuteCommand>(params))
+        let request = Request::with_params::<ExecuteCommandRequest>(params);
+
+        let (id, mut results) = language_server.request_with_result(request);
+
+        let result = async move {
+            // TODO: This did not have a timeout before; check if this change is fine.
+            match tokio::time::timeout(language_server.timeout(), results.recv()).await {
+                Ok(Some(Results::ExecuteCommand(result))) => Ok(result),
+                Err(_) => {
+                    std::hint::cold_path();
+                    language_server.cancel(id.clone());
+                    Err(Error::Timeout(id))
+                }
+                Ok(None) => todo!(),
+                Ok(Some(_)) => unreachable!(),
+            }
+        };
+
+        Some(result)
     }
 
-    pub fn did_change_watched_files(&self, changes: Vec<lsp::FileEvent>) {
-        self.notify::<lsp::notification::DidChangeWatchedFiles>(lsp::DidChangeWatchedFilesParams {
-            changes,
-        })
+    #[inline]
+    pub fn did_change_watched_files(&self, changes: Vec<FileEvent>) {
+        let language_server = self;
+        let params = DidChangeWatchedFilesParams { changes };
+        let notification = Notification::with_params::<DidChangeWatchedFilesNotification>(params);
+        language_server.notify(notification)
     }
 }

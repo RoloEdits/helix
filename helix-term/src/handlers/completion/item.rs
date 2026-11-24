@@ -1,8 +1,8 @@
 use std::mem;
 
 use helix_core::completion::CompletionProvider;
-use helix_lsp::{lsp, LanguageServerId};
 use helix_view::handlers::completion::ResponseContext;
+use lsp::LanguageServerId;
 
 pub struct CompletionResponse {
     pub items: CompletionItems,
@@ -11,7 +11,7 @@ pub struct CompletionResponse {
 }
 
 pub enum CompletionItems {
-    Lsp(Vec<lsp::CompletionItem>),
+    Lsp(Vec<lsp::types::CompletionItem>),
     Other(Vec<CompletionItem>),
 }
 
@@ -29,7 +29,7 @@ impl CompletionResponse {
         match &mut self.items {
             CompletionItems::Lsp(items) => dst.extend(items.drain(..).map(|item| {
                 CompletionItem::Lsp(LspCompletionItem {
-                    item,
+                    item: Box::new(item),
                     provider: match self.provider {
                         CompletionProvider::Lsp(provider) => provider,
                         _ => unreachable!(),
@@ -46,7 +46,7 @@ impl CompletionResponse {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct LspCompletionItem {
-    pub item: lsp::CompletionItem,
+    pub item: Box<lsp::types::CompletionItem>,
     pub provider: LanguageServerId,
     pub resolved: bool,
     // TODO: we should not be filtering and sorting incomplete completion list

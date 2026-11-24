@@ -5,11 +5,10 @@ use helix_core::completion::CompletionProvider;
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_core::{Rope, Selection, Transaction};
 use helix_event::{register_hook, TaskHandle};
-use helix_lsp::lsp;
-use helix_stdx::rope::RopeSliceExt;
 use helix_view::document::Mode;
 use helix_view::handlers::completion::{CompletionEvent, ResponseContext};
 use helix_view::Editor;
+use stdx::rope::RopeSliceExt;
 use tokio::task::JoinSet;
 
 use crate::commands;
@@ -162,7 +161,7 @@ pub fn trigger_auto_completion(editor: &Editor, trigger_char_only: bool) {
     let is_trigger_char = doc
         .language_servers_with_feature(LanguageServerFeature::Completion)
         .any(|ls| {
-            matches!(&ls.capabilities().completion_provider, Some(lsp::CompletionOptions {
+            matches!(&ls.capabilities().completion_provider, Some(lsp::types::CompletionOptions {
                         trigger_characters: Some(triggers),
                         ..
                     }) if triggers.iter().any(|trigger| text.ends_with(trigger)))

@@ -1,715 +1,5846 @@
-/*!
-
-Language Server Protocol types for Rust.
-
-Based on: <https://microsoft.github.io/language-server-protocol/specification>
-
-This library uses the URL crate for parsing URIs.  Note that there is
-some confusion on the meaning of URLs vs URIs:
-<http://stackoverflow.com/a/28865728/393898>.  According to that
-information, on the classical sense of "URLs", "URLs" are a subset of
-URIs, But on the modern/new meaning of URLs, they are the same as
-URIs.  The important take-away aspect is that the URL crate should be
-able to parse any URI, such as `urn:isbn:0451450523`.
-
-
-*/
-#![allow(non_upper_case_globals)]
+//! Language Server Protocol types for Rust.
+//!
+//! Based on: <https://microsoft.github.io/language-server-protocol/specification>
+#![allow(non_upper_case_globals, clippy::wildcard_imports, deprecated)]
 #![forbid(unsafe_code)]
 
-use bitflags::bitflags;
-
-use std::{collections::HashMap, fmt::Debug};
-
-pub use helix_stdx::Url;
-use serde::{de, de::Error as Error_, Deserialize, Serialize};
-use serde_json::Value;
-
-// Large enough to contain any enumeration name defined in this crate
-type PascalCaseBuf = [u8; 32];
-const fn fmt_pascal_case_const(name: &str) -> (PascalCaseBuf, usize) {
-    let mut buf = [0; 32];
-    let mut buf_i = 0;
-    let mut name_i = 0;
-    let name = name.as_bytes();
-    while name_i < name.len() {
-        let first = name[name_i];
-        name_i += 1;
-
-        buf[buf_i] = first;
-        buf_i += 1;
-
-        while name_i < name.len() {
-            let rest = name[name_i];
-            name_i += 1;
-            if rest == b'_' {
-                break;
-            }
-
-            buf[buf_i] = rest.to_ascii_lowercase();
-            buf_i += 1;
-        }
-    }
-    (buf, buf_i)
-}
-
-fn fmt_pascal_case(f: &mut std::fmt::Formatter<'_>, name: &str) -> std::fmt::Result {
-    for word in name.split('_') {
-        let mut chars = word.chars();
-        let first = chars.next().unwrap();
-        write!(f, "{}", first)?;
-        for rest in chars {
-            write!(f, "{}", rest.to_lowercase())?;
-        }
-    }
-    Ok(())
-}
-
-macro_rules! lsp_enum {
-    (impl $typ: ident { $( $(#[$attr:meta])* pub const $name: ident : $enum_type: ty = $value: expr; )* }) => {
-        impl $typ {
-            $(
-            $(#[$attr])*
-            pub const $name: $enum_type = $value;
-            )*
-        }
-
-        impl std::fmt::Debug for $typ {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match *self {
-                    $(
-                    Self::$name => crate::fmt_pascal_case(f, stringify!($name)),
-                    )*
-                    _ => write!(f, "{}({})", stringify!($typ), self.0),
-                }
-            }
-        }
-
-        impl std::convert::TryFrom<&str> for $typ {
-            type Error = &'static str;
-            fn try_from(value: &str) -> Result<Self, Self::Error> {
-                match () {
-                    $(
-                        _ if {
-                            const X: (crate::PascalCaseBuf, usize) = crate::fmt_pascal_case_const(stringify!($name));
-                            let (buf, len) = X;
-                            &buf[..len] == value.as_bytes()
-                        } => Ok(Self::$name),
-                    )*
-                    _ => Err("unknown enum variant"),
-                }
-            }
-        }
-
-    }
-}
-
-pub mod error_codes;
 pub mod notification;
 pub mod request;
 
-mod call_hierarchy;
-pub use call_hierarchy::*;
+mod json_rpc;
+use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
-mod code_action;
-pub use code_action::*;
+use json_rpc::deserialize_some;
 
-mod code_lens;
-pub use code_lens::*;
+use serde::{Deserialize, Serialize, ser::SerializeSeq as _};
+use sonic_rs::{Array, Object, Value};
+pub use stdx::Url as Uri;
 
-mod color;
-pub use color::*;
+/// Represents a non-spec method.
+///
+/// Helix (so far) does not implement nonstandard methods, so we return this
+/// as an error when one is encountered.
+#[derive(Debug)]
+pub struct NonStandardMethod<'method>(&'method str);
 
-mod completion;
-pub use completion::*;
-
-mod document_diagnostic;
-pub use document_diagnostic::*;
-
-mod document_highlight;
-pub use document_highlight::*;
-
-mod document_link;
-pub use document_link::*;
-
-mod document_symbols;
-pub use document_symbols::*;
-
-mod file_operations;
-pub use file_operations::*;
-
-mod folding_range;
-pub use folding_range::*;
-
-mod formatting;
-pub use formatting::*;
-
-mod hover;
-pub use hover::*;
-
-mod inlay_hint;
-pub use inlay_hint::*;
-
-mod inline_value;
-pub use inline_value::*;
-
-#[cfg(feature = "proposed")]
-mod inline_completion;
-#[cfg(feature = "proposed")]
-pub use inline_completion::*;
-
-mod moniker;
-pub use moniker::*;
-
-mod progress;
-pub use progress::*;
-
-mod references;
-pub use references::*;
-
-mod rename;
-pub use rename::*;
-
-pub mod selection_range;
-pub use selection_range::*;
-
-mod semantic_tokens;
-pub use semantic_tokens::*;
-
-mod signature_help;
-pub use signature_help::*;
-
-mod type_hierarchy;
-pub use type_hierarchy::*;
-
-mod linked_editing;
-pub use linked_editing::*;
-
-mod window;
-pub use window::*;
-
-mod workspace_diagnostic;
-pub use workspace_diagnostic::*;
-
-mod workspace_folders;
-pub use workspace_folders::*;
-
-mod workspace_symbols;
-pub use workspace_symbols::*;
-
-pub mod lsif;
-
-mod trace;
-pub use trace::*;
-
-/* ----------------- Auxiliary types ----------------- */
-
-#[derive(Debug, Eq, Hash, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum NumberOrString {
-    Number(i32),
-    String(String),
+impl std::fmt::Display for NonStandardMethod<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 
-/* ----------------- Cancel support ----------------- */
+impl std::error::Error for NonStandardMethod<'_> {}
 
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct CancelParams {
-    /// The request id to cancel.
-    pub id: NumberOrString,
-}
-
-/* ----------------- Basic JSON Structures ----------------- */
+// ---------------------------------SPEC----------------------------------------
 
 /// The LSP any type
 ///
 /// @since 3.17.0
-pub type LSPAny = serde_json::Value;
+pub type LSPAny = Value;
 
 /// LSP object definition.
 ///
 /// @since 3.17.0
-pub type LSPObject = serde_json::Map<String, serde_json::Value>;
+pub type LSPObject = Object;
 
 /// LSP arrays.
 ///
 /// @since 3.17.0
-pub type LSPArray = Vec<serde_json::Value>;
+pub type LSPArray = Array;
 
-/// Position in a text document expressed as zero-based line and character offset.
-/// A position is between two characters like an 'insert' cursor in a editor.
-#[derive(
-    Debug, Eq, PartialEq, Ord, PartialOrd, Copy, Clone, Default, Deserialize, Serialize, Hash,
-)]
-pub struct Position {
-    /// Line position in a document (zero-based).
-    pub line: u32,
-    /// Character offset on a line in a document (zero-based). The meaning of this
-    /// offset is determined by the negotiated `PositionEncodingKind`.
-    ///
-    /// If the character value is greater than the line length it defaults back
-    /// to the line length.
-    pub character: u32,
-}
-
-impl Position {
-    pub fn new(line: u32, character: u32) -> Position {
-        Position { line, character }
-    }
-}
-
-/// A range in a text document expressed as (zero-based) start and end positions.
-/// A range is comparable to a selection in an editor. Therefore the end position is exclusive.
-#[derive(Debug, Eq, PartialEq, Copy, Clone, Default, Deserialize, Serialize, Hash)]
-pub struct Range {
-    /// The range's start position.
-    pub start: Position,
-    /// The range's end position.
-    pub end: Position,
-}
-
-impl Range {
-    pub fn new(start: Position, end: Position) -> Range {
-        Range { start, end }
-    }
-}
-
-/// Represents a location inside a resource, such as a line inside a text file.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize, Hash)]
-pub struct Location {
-    pub uri: Url,
-    pub range: Range,
-}
-
-impl Location {
-    pub fn new(uri: Url, range: Range) -> Location {
-        Location { uri, range }
-    }
-}
-
-/// Represents a link between a source and a target location.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocationLink {
-    /// Span of the origin of this link.
-    ///
-    /// Used as the underlined span for mouse interaction. Defaults to the word range at
-    /// the mouse position.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin_selection_range: Option<Range>,
-
-    /// The target resource identifier of this link.
-    pub target_uri: Url,
-
-    /// The full target range of this link.
-    pub target_range: Range,
-
-    /// The span of this link.
-    pub target_selection_range: Range,
-}
-
-/// A type indicating how positions are encoded,
-/// specifically what column offsets mean.
+/// Information about where a symbol is defined.
 ///
-/// @since 3.17.0
-#[derive(Debug, Eq, PartialEq, Hash, PartialOrd, Clone, Deserialize, Serialize)]
-pub struct PositionEncodingKind(std::borrow::Cow<'static, str>);
+/// Provides additional metadata over normal [location][Location] definitions, including the range of
+/// the defining symbol
+pub type DefinitionLink = LocationLink;
 
-impl PositionEncodingKind {
-    /// Character offsets count UTF-8 code units.
-    pub const UTF8: PositionEncodingKind = PositionEncodingKind::new("utf-8");
-
-    /// Character offsets count UTF-16 code units.
-    ///
-    /// This is the default and must always be supported
-    /// by servers
-    pub const UTF16: PositionEncodingKind = PositionEncodingKind::new("utf-16");
-
-    /// Character offsets count UTF-32 code units.
-    ///
-    /// Implementation note: these are the same as Unicode code points,
-    /// so this `PositionEncodingKind` may also be used for an
-    /// encoding-agnostic representation of character offsets.
-    pub const UTF32: PositionEncodingKind = PositionEncodingKind::new("utf-32");
-
-    pub const fn new(tag: &'static str) -> Self {
-        PositionEncodingKind(std::borrow::Cow::Borrowed(tag))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for PositionEncodingKind {
-    fn from(from: String) -> Self {
-        PositionEncodingKind(std::borrow::Cow::from(from))
-    }
-}
-
-impl From<&'static str> for PositionEncodingKind {
-    fn from(from: &'static str) -> Self {
-        PositionEncodingKind::new(from)
-    }
-}
-
-/// Represents a diagnostic, such as a compiler error or warning.
-/// Diagnostic objects are only valid in the scope of a resource.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Diagnostic {
-    /// The range at which the message applies.
-    pub range: Range,
-
-    /// The diagnostic's severity. Can be omitted. If omitted it is up to the
-    /// client to interpret diagnostics as error, warning, info or hint.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub severity: Option<DiagnosticSeverity>,
-
-    /// The diagnostic's code. Can be omitted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<NumberOrString>,
-
-    /// An optional property to describe the error code.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_description: Option<CodeDescription>,
-
-    /// A human-readable string describing the source of this
-    /// diagnostic, e.g. 'typescript' or 'super lint'.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-
-    /// The diagnostic's message.
-    pub message: String,
-
-    /// An array of related diagnostic information, e.g. when symbol-names within
-    /// a scope collide all definitions can be marked via this property.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub related_information: Option<Vec<DiagnosticRelatedInformation>>,
-
-    /// Additional metadata about the diagnostic.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<DiagnosticTag>>,
-
-    /// A data entry field that is preserved between a `textDocument/publishDiagnostics`
-    /// notification and `textDocument/codeAction` request.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodeDescription {
-    pub href: Url,
-}
-
-impl Diagnostic {
-    pub fn new(
-        range: Range,
-        severity: Option<DiagnosticSeverity>,
-        code: Option<NumberOrString>,
-        source: Option<String>,
-        message: String,
-        related_information: Option<Vec<DiagnosticRelatedInformation>>,
-        tags: Option<Vec<DiagnosticTag>>,
-    ) -> Diagnostic {
-        Diagnostic {
-            range,
-            severity,
-            code,
-            source,
-            message,
-            related_information,
-            tags,
-            ..Diagnostic::default()
-        }
-    }
-
-    pub fn new_simple(range: Range, message: String) -> Diagnostic {
-        Self::new(range, None, None, None, message, None, None)
-    }
-
-    pub fn new_with_code_number(
-        range: Range,
-        severity: DiagnosticSeverity,
-        code_number: i32,
-        source: Option<String>,
-        message: String,
-    ) -> Diagnostic {
-        let code = Some(NumberOrString::Number(code_number));
-        Self::new(range, Some(severity), code, source, message, None, None)
-    }
-}
-
-/// The protocol currently supports the following diagnostic severities:
-#[derive(Eq, PartialEq, Ord, PartialOrd, Clone, Copy, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct DiagnosticSeverity(i32);
-lsp_enum! {
-impl DiagnosticSeverity {
-    /// Reports an error.
-    pub const ERROR: DiagnosticSeverity = DiagnosticSeverity(1);
-    /// Reports a warning.
-    pub const WARNING: DiagnosticSeverity = DiagnosticSeverity(2);
-    /// Reports an information.
-    pub const INFORMATION: DiagnosticSeverity = DiagnosticSeverity(3);
-    /// Reports a hint.
-    pub const HINT: DiagnosticSeverity = DiagnosticSeverity(4);
-}
-}
-
-/// Represents a related message and source code location for a diagnostic. This
-/// should be used to point to code locations that cause or related to a
-/// diagnostics, e.g when duplicating a symbol in a scope.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct DiagnosticRelatedInformation {
-    /// The location of this related diagnostic information.
-    pub location: Location,
-
-    /// The message of this related diagnostic information.
-    pub message: String,
-}
-
-/// The diagnostic tags.
-#[derive(Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct DiagnosticTag(i32);
-lsp_enum! {
-impl DiagnosticTag {
-    /// Unused or unnecessary code.
-    /// Clients are allowed to render diagnostics with this tag faded out instead of having
-    /// an error squiggle.
-    pub const UNNECESSARY: DiagnosticTag = DiagnosticTag(1);
-
-    /// Deprecated or obsolete code.
-    /// Clients are allowed to rendered diagnostics with this tag strike through.
-    pub const DEPRECATED: DiagnosticTag = DiagnosticTag(2);
-}
-}
-
-/// Represents a reference to a command. Provides a title which will be used to represent a command in the UI.
-/// Commands are identified by a string identifier. The recommended way to handle commands is to implement
-/// their execution on the server side if the client and server provides the corresponding capabilities.
-/// Alternatively the tool extension code could handle the command.
-/// The protocol currently doesn’t specify a set of well-known commands.
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-pub struct Command {
-    /// Title of the command, like `save`.
-    pub title: String,
-    /// The identifier of the actual command handler.
-    pub command: String,
-    /// Arguments that the command handler should be
-    /// invoked with.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<Vec<Value>>,
-}
-
-impl Command {
-    pub fn new(title: String, command: String, arguments: Option<Vec<Value>>) -> Command {
-        Command {
-            title,
-            command,
-            arguments,
-        }
-    }
-}
-
-/// A textual edit applicable to a text document.
+/// Information about where a symbol is declared.
 ///
-/// If n `TextEdit`s are applied to a text document all text edits describe changes to the initial document version.
-/// Execution wise text edits should applied from the bottom to the top of the text document. Overlapping text edits
-/// are not supported.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextEdit {
-    /// The range of the text document to be manipulated. To insert
-    /// text into a document create a range where start === end.
-    pub range: Range,
-    /// The string to be inserted. For delete operations use an
-    /// empty string.
-    pub new_text: String,
-}
+/// Provides additional metadata over normal [location][Location] declarations, including the range of
+/// the declaring symbol.
+pub type DeclarationLink = LocationLink;
 
-impl TextEdit {
-    pub fn new(range: Range, new_text: String) -> TextEdit {
-        TextEdit { range, new_text }
-    }
-}
-
-/// An identifier referring to a change annotation managed by a workspace
-/// edit.
+/// An identifier to refer to a change annotation stored with a workspace edit.
 ///
 /// @since 3.16.0
 pub type ChangeAnnotationIdentifier = String;
 
-/// A special text edit with an additional change annotation.
+/// A document selector is the combination of one or many document filters.
+///
+/// @sample `let sel:DocumentSelector = [{ language: 'typescript' }, { language: 'json', pattern: '**∕tsconfig.json' }]`;
+///
+/// The use of a string as a document filter is deprecated @since 3.16.0.
+pub type DocumentSelector = Vec<DocumentFilter>;
+
+/// The glob pattern to watch relative to the base path.
+///
+/// Glob patterns can have the following syntax:
+/// - `*` to match zero or more characters in a path segment
+/// - `?` to match on one character in a path segment
+/// - `**` to match any number of path segments, including none
+/// - `{}` to group conditions (e.g. `**/*.{ts,js}` matches all TypeScript and JavaScript files)
+/// - `[]` to declare a range of characters to match in a path segment (e.g., `example.[0-9]` to match on `example.0`, `example.1`, …)
+/// - `[!...]` to negate a range of characters to match in a path segment (e.g., `example.[!0-9]` to match on `example.a`, `example.b`, but not `example.0`)
+///
+/// @since 3.17.0
+pub type Pattern = String;
+
+pub type RegularExpressionEngineKind = String;
+
+/// Indicates in which direction a message is sent in the protocol.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+pub enum MessageDirection {
+    ClientToServer,
+    ServerToClient,
+    Both,
+}
+
+impl MessageDirection {
+    #[inline]
+    #[must_use]
+    pub const fn is_client_to_server(&self) -> bool {
+        matches!(self, Self::ClientToServer)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_server_to_client(&self) -> bool {
+        matches!(self, Self::ServerToClient)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_both(&self) -> bool {
+        matches!(self, Self::Both)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum ActiveParameter {
+    Int(u32),
+    Null,
+}
+impl From<u32> for ActiveParameter {
+    fn from(v: u32) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<()> for ActiveParameter {
+    fn from((): ()) -> Self {
+        Self::Null
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum BaseUri {
+    WorkspaceFolder(WorkspaceFolder),
+    Uri(Uri),
+}
+impl From<WorkspaceFolder> for BaseUri {
+    fn from(v: WorkspaceFolder) -> Self {
+        Self::WorkspaceFolder(v)
+    }
+}
+impl From<Uri> for BaseUri {
+    fn from(v: Uri) -> Self {
+        Self::Uri(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum CallHierarchyProvider {
+    Bool(bool),
+    CallHierarchyOptions(CallHierarchyOptions),
+    CallHierarchyRegistrationOptions(CallHierarchyRegistrationOptions),
+}
+impl From<bool> for CallHierarchyProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<CallHierarchyOptions> for CallHierarchyProvider {
+    fn from(v: CallHierarchyOptions) -> Self {
+        Self::CallHierarchyOptions(v)
+    }
+}
+impl From<CallHierarchyRegistrationOptions> for CallHierarchyProvider {
+    fn from(v: CallHierarchyRegistrationOptions) -> Self {
+        Self::CallHierarchyRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ChangeNotifications {
+    String(String),
+    Bool(bool),
+}
+impl From<String> for ChangeNotifications {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for ChangeNotifications {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for ChangeNotifications {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for ChangeNotifications {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for ChangeNotifications {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<bool> for ChangeNotifications {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum ClientSemanticTokensRequestOptionsFull {
+    Bool(bool),
+    ClientSemanticTokensRequestFullDelta(ClientSemanticTokensRequestFullDelta),
+}
+impl From<bool> for ClientSemanticTokensRequestOptionsFull {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<ClientSemanticTokensRequestFullDelta> for ClientSemanticTokensRequestOptionsFull {
+    fn from(v: ClientSemanticTokensRequestFullDelta) -> Self {
+        Self::ClientSemanticTokensRequestFullDelta(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(untagged)]
+pub enum ClientSemanticTokensRequestOptionsRange {
+    Bool(bool),
+    Object(LSPObject),
+}
+impl From<bool> for ClientSemanticTokensRequestOptionsRange {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<LSPObject> for ClientSemanticTokensRequestOptionsRange {
+    fn from(v: LSPObject) -> Self {
+        Self::Object(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Code {
+    Int(i32),
+    String(String),
+}
+impl From<i32> for Code {
+    fn from(v: i32) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<String> for Code {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Code {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Code {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Code {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Code {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum CodeActionPartialResponse {
+    Command(Command),
+    CodeAction(Box<CodeAction>),
+}
+
+impl From<Command> for CodeActionPartialResponse {
+    #[inline]
+    fn from(v: Command) -> Self {
+        Self::Command(v)
+    }
+}
+
+impl From<CodeAction> for CodeActionPartialResponse {
+    #[inline]
+    fn from(v: CodeAction) -> Self {
+        Self::CodeAction(Box::new(v))
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum CodeActionProvider {
+    Bool(bool),
+    CodeActionOptions(CodeActionOptions),
+}
+impl From<bool> for CodeActionProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<CodeActionOptions> for CodeActionProvider {
+    fn from(v: CodeActionOptions) -> Self {
+        Self::CodeActionOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum CodeActionResponse {
+    Command(Command),
+    CodeAction(Box<CodeAction>),
+}
+impl From<Command> for CodeActionResponse {
+    #[inline]
+    fn from(v: Command) -> Self {
+        Self::Command(v)
+    }
+}
+impl From<CodeAction> for CodeActionResponse {
+    #[inline]
+    fn from(v: CodeAction) -> Self {
+        Self::CodeAction(Box::new(v))
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ColorProvider {
+    Bool(bool),
+    DocumentColorOptions(DocumentColorOptions),
+    DocumentColorRegistrationOptions(DocumentColorRegistrationOptions),
+}
+impl From<bool> for ColorProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DocumentColorOptions> for ColorProvider {
+    fn from(v: DocumentColorOptions) -> Self {
+        Self::DocumentColorOptions(v)
+    }
+}
+impl From<DocumentColorRegistrationOptions> for ColorProvider {
+    fn from(v: DocumentColorRegistrationOptions) -> Self {
+        Self::DocumentColorRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum CompletionItemTextEdit {
+    TextEdit(TextEdit),
+    InsertReplaceEdit(InsertReplaceEdit),
+}
+impl From<TextEdit> for CompletionItemTextEdit {
+    fn from(v: TextEdit) -> Self {
+        Self::TextEdit(v)
+    }
+}
+impl From<InsertReplaceEdit> for CompletionItemTextEdit {
+    fn from(v: InsertReplaceEdit) -> Self {
+        Self::InsertReplaceEdit(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum CompletionResponse {
+    CompletionItemList(Vec<CompletionItem>),
+    CompletionList(Box<CompletionList>),
+}
+impl From<Vec<CompletionItem>> for CompletionResponse {
+    fn from(v: Vec<CompletionItem>) -> Self {
+        Self::CompletionItemList(v)
+    }
+}
+impl From<CompletionList> for CompletionResponse {
+    fn from(v: CompletionList) -> Self {
+        Self::CompletionList(Box::new(v))
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Contents {
+    MarkedStringList(Vec<MarkedString>),
+    MarkedString(MarkedString),
+    MarkupContent(MarkupContent),
+}
+impl From<Vec<MarkedString>> for Contents {
+    fn from(v: Vec<MarkedString>) -> Self {
+        Self::MarkedStringList(v)
+    }
+}
+impl From<MarkedString> for Contents {
+    fn from(v: MarkedString) -> Self {
+        Self::MarkedString(v)
+    }
+}
+impl From<MarkupContent> for Contents {
+    fn from(v: MarkupContent) -> Self {
+        Self::MarkupContent(v)
+    }
+}
+
+/// The declaration of a symbol representation as one or many [locations][Location].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Declaration {
+    Location(Location),
+    LocationList(Vec<Location>),
+}
+impl From<Location> for Declaration {
+    fn from(v: Location) -> Self {
+        Self::Location(v)
+    }
+}
+impl From<Vec<Location>> for Declaration {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DeclarationPartialResponse {
+    LocationList(Vec<Location>),
+    DeclarationLinkList(Vec<DeclarationLink>),
+}
+impl From<Vec<Location>> for DeclarationPartialResponse {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+impl From<Vec<DeclarationLink>> for DeclarationPartialResponse {
+    fn from(v: Vec<DeclarationLink>) -> Self {
+        Self::DeclarationLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DeclarationProvider {
+    Bool(bool),
+    DeclarationOptions(DeclarationOptions),
+    DeclarationRegistrationOptions(DeclarationRegistrationOptions),
+}
+impl From<bool> for DeclarationProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DeclarationOptions> for DeclarationProvider {
+    fn from(v: DeclarationOptions) -> Self {
+        Self::DeclarationOptions(v)
+    }
+}
+impl From<DeclarationRegistrationOptions> for DeclarationProvider {
+    fn from(v: DeclarationRegistrationOptions) -> Self {
+        Self::DeclarationRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DeclarationResponse {
+    Declaration(Declaration),
+    DeclarationLinkList(Vec<DeclarationLink>),
+}
+impl From<Declaration> for DeclarationResponse {
+    fn from(v: Declaration) -> Self {
+        Self::Declaration(v)
+    }
+}
+impl From<Vec<DeclarationLink>> for DeclarationResponse {
+    fn from(v: Vec<DeclarationLink>) -> Self {
+        Self::DeclarationLinkList(v)
+    }
+}
+
+/// The definition of a symbol represented as one or many [locations][Location].
+/// For most programming languages there is only one location at which a symbol is
+/// defined.
+///
+/// Servers should prefer returning `DefinitionLink` over `Definition` if supported
+/// by the client.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Definition {
+    Location(Location),
+    LocationList(Vec<Location>),
+}
+impl From<Location> for Definition {
+    fn from(v: Location) -> Self {
+        Self::Location(v)
+    }
+}
+impl From<Vec<Location>> for Definition {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DefinitionPartialResponse {
+    LocationList(Vec<Location>),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Vec<Location>> for DefinitionPartialResponse {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for DefinitionPartialResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum DefinitionProvider {
+    Bool(bool),
+    DefinitionOptions(DefinitionOptions),
+}
+impl From<bool> for DefinitionProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DefinitionOptions> for DefinitionProvider {
+    fn from(v: DefinitionOptions) -> Self {
+        Self::DefinitionOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DefinitionResponse {
+    Definition(Definition),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Definition> for DefinitionResponse {
+    fn from(v: Definition) -> Self {
+        Self::Definition(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for DefinitionResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DiagnosticProvider {
+    DiagnosticOptions(DiagnosticOptions),
+    DiagnosticRegistrationOptions(DiagnosticRegistrationOptions),
+}
+impl From<DiagnosticOptions> for DiagnosticProvider {
+    fn from(v: DiagnosticOptions) -> Self {
+        Self::DiagnosticOptions(v)
+    }
+}
+impl From<DiagnosticRegistrationOptions> for DiagnosticProvider {
+    fn from(v: DiagnosticRegistrationOptions) -> Self {
+        Self::DiagnosticRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DocumentChange {
+    TextDocumentEdit(TextDocumentEdit),
+    CreateFile(CreateFile),
+    RenameFile(RenameFile),
+    DeleteFile(DeleteFile),
+}
+impl From<TextDocumentEdit> for DocumentChange {
+    fn from(v: TextDocumentEdit) -> Self {
+        Self::TextDocumentEdit(v)
+    }
+}
+impl From<CreateFile> for DocumentChange {
+    fn from(v: CreateFile) -> Self {
+        Self::CreateFile(v)
+    }
+}
+impl From<RenameFile> for DocumentChange {
+    fn from(v: RenameFile) -> Self {
+        Self::RenameFile(v)
+    }
+}
+impl From<DeleteFile> for DocumentChange {
+    fn from(v: DeleteFile) -> Self {
+        Self::DeleteFile(v)
+    }
+}
+
+/// The result of a document diagnostic pull request. A report can
+/// either be a full report containing all diagnostics for the
+/// requested document or an unchanged report indicating that nothing
+/// has changed in terms of diagnostics in comparison to the last
+/// pull request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum DocumentDiagnosticReport {
+    RelatedFullDocumentDiagnosticReport(RelatedFullDocumentDiagnosticReport),
+    RelatedUnchangedDocumentDiagnosticReport(RelatedUnchangedDocumentDiagnosticReport),
+}
+impl From<RelatedFullDocumentDiagnosticReport> for DocumentDiagnosticReport {
+    fn from(v: RelatedFullDocumentDiagnosticReport) -> Self {
+        Self::RelatedFullDocumentDiagnosticReport(v)
+    }
+}
+impl From<RelatedUnchangedDocumentDiagnosticReport> for DocumentDiagnosticReport {
+    fn from(v: RelatedUnchangedDocumentDiagnosticReport) -> Self {
+        Self::RelatedUnchangedDocumentDiagnosticReport(v)
+    }
+}
+
+/// The document diagnostic report used when reporting partial result.
+///
+/// When using partial results, the first literal sent needs to be a
+/// DocumentDiagnosticReport providing the diagnostics on the document
+/// followed by n DocumentDiagnosticReportPartialResult literals providing
+/// the diagnostics for related documents.
+///
+/// ```text
+/// DocumentDiagnosticReport
+/// DocumentDiagnosticReportPartialResult
+/// DocumentDiagnosticReportPartialResult
+/// ...
+/// ```
+///
+/// @since 3.18.1
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum DocumentDiagnosticReportProgress {
+    DocumentDiagnosticReport(DocumentDiagnosticReport),
+    DocumentDiagnosticReportPartialResult(DocumentDiagnosticReportPartialResult),
+}
+impl From<DocumentDiagnosticReport> for DocumentDiagnosticReportProgress {
+    fn from(v: DocumentDiagnosticReport) -> Self {
+        Self::DocumentDiagnosticReport(v)
+    }
+}
+impl From<DocumentDiagnosticReportPartialResult> for DocumentDiagnosticReportProgress {
+    fn from(v: DocumentDiagnosticReportPartialResult) -> Self {
+        Self::DocumentDiagnosticReportPartialResult(v)
+    }
+}
+
+/// A document filter describes a top level text document or
+/// a notebook cell document.
+///
+/// @since 3.17.0 - support for NotebookCellTextDocumentFilter.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DocumentFilter {
+    TextDocumentFilter(TextDocumentFilter),
+    NotebookCellTextDocumentFilter(NotebookCellTextDocumentFilter),
+}
+impl From<TextDocumentFilter> for DocumentFilter {
+    fn from(v: TextDocumentFilter) -> Self {
+        Self::TextDocumentFilter(v)
+    }
+}
+impl From<NotebookCellTextDocumentFilter> for DocumentFilter {
+    fn from(v: NotebookCellTextDocumentFilter) -> Self {
+        Self::NotebookCellTextDocumentFilter(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum DocumentFormattingProvider {
+    Bool(bool),
+    DocumentFormattingOptions(DocumentFormattingOptions),
+}
+impl From<bool> for DocumentFormattingProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DocumentFormattingOptions> for DocumentFormattingProvider {
+    fn from(v: DocumentFormattingOptions) -> Self {
+        Self::DocumentFormattingOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum DocumentHighlightProvider {
+    Bool(bool),
+    DocumentHighlightOptions(DocumentHighlightOptions),
+}
+impl From<bool> for DocumentHighlightProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DocumentHighlightOptions> for DocumentHighlightProvider {
+    fn from(v: DocumentHighlightOptions) -> Self {
+        Self::DocumentHighlightOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum DocumentRangeFormattingProvider {
+    Bool(bool),
+    DocumentRangeFormattingOptions(DocumentRangeFormattingOptions),
+}
+impl From<bool> for DocumentRangeFormattingProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DocumentRangeFormattingOptions> for DocumentRangeFormattingProvider {
+    fn from(v: DocumentRangeFormattingOptions) -> Self {
+        Self::DocumentRangeFormattingOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DocumentSymbolPartialResponse {
+    SymbolInformationList(Vec<SymbolInformation>),
+    DocumentSymbolList(Vec<DocumentSymbol>),
+}
+impl From<Vec<SymbolInformation>> for DocumentSymbolPartialResponse {
+    fn from(v: Vec<SymbolInformation>) -> Self {
+        Self::SymbolInformationList(v)
+    }
+}
+impl From<Vec<DocumentSymbol>> for DocumentSymbolPartialResponse {
+    fn from(v: Vec<DocumentSymbol>) -> Self {
+        Self::DocumentSymbolList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DocumentSymbolProvider {
+    Bool(bool),
+    DocumentSymbolOptions(DocumentSymbolOptions),
+}
+impl From<bool> for DocumentSymbolProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<DocumentSymbolOptions> for DocumentSymbolProvider {
+    fn from(v: DocumentSymbolOptions) -> Self {
+        Self::DocumentSymbolOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum DocumentSymbolResponse {
+    SymbolInformationList(Vec<SymbolInformation>),
+    DocumentSymbolList(Vec<DocumentSymbol>),
+}
+impl From<Vec<SymbolInformation>> for DocumentSymbolResponse {
+    fn from(v: Vec<SymbolInformation>) -> Self {
+        Self::SymbolInformationList(v)
+    }
+}
+impl From<Vec<DocumentSymbol>> for DocumentSymbolResponse {
+    fn from(v: Vec<DocumentSymbol>) -> Self {
+        Self::DocumentSymbolList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Documentation {
+    String(String),
+    MarkupContent(MarkupContent),
+}
+impl From<String> for Documentation {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Documentation {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Documentation {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Documentation {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Documentation {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<MarkupContent> for Documentation {
+    fn from(v: MarkupContent) -> Self {
+        Self::MarkupContent(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Edit {
+    TextEdit(TextEdit),
+    AnnotatedTextEdit(AnnotatedTextEdit),
+    SnippetTextEdit(SnippetTextEdit),
+}
+impl From<TextEdit> for Edit {
+    fn from(v: TextEdit) -> Self {
+        Self::TextEdit(v)
+    }
+}
+impl From<AnnotatedTextEdit> for Edit {
+    fn from(v: AnnotatedTextEdit) -> Self {
+        Self::AnnotatedTextEdit(v)
+    }
+}
+impl From<SnippetTextEdit> for Edit {
+    fn from(v: SnippetTextEdit) -> Self {
+        Self::SnippetTextEdit(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum EditRange {
+    Range(Range),
+    EditRangeWithInsertReplace(EditRangeWithInsertReplace),
+}
+impl From<Range> for EditRange {
+    fn from(v: Range) -> Self {
+        Self::Range(v)
+    }
+}
+impl From<EditRangeWithInsertReplace> for EditRange {
+    fn from(v: EditRangeWithInsertReplace) -> Self {
+        Self::EditRangeWithInsertReplace(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum FoldingRangeProvider {
+    Bool(bool),
+    FoldingRangeOptions(FoldingRangeOptions),
+    FoldingRangeRegistrationOptions(FoldingRangeRegistrationOptions),
+}
+impl From<bool> for FoldingRangeProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<FoldingRangeOptions> for FoldingRangeProvider {
+    fn from(v: FoldingRangeOptions) -> Self {
+        Self::FoldingRangeOptions(v)
+    }
+}
+impl From<FoldingRangeRegistrationOptions> for FoldingRangeProvider {
+    fn from(v: FoldingRangeRegistrationOptions) -> Self {
+        Self::FoldingRangeRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum Full {
+    Bool(bool),
+    SemanticTokensFullDelta(SemanticTokensFullDelta),
+}
+impl From<bool> for Full {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<SemanticTokensFullDelta> for Full {
+    fn from(v: SemanticTokensFullDelta) -> Self {
+        Self::SemanticTokensFullDelta(v)
+    }
+}
+
+/// The glob pattern. Either a string pattern or a relative pattern.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum GlobPattern {
+    Pattern(Pattern),
+    RelativePattern(RelativePattern),
+}
+impl From<Pattern> for GlobPattern {
+    fn from(v: Pattern) -> Self {
+        Self::Pattern(v)
+    }
+}
+impl From<RelativePattern> for GlobPattern {
+    fn from(v: RelativePattern) -> Self {
+        Self::RelativePattern(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum HoverProvider {
+    Bool(bool),
+    HoverOptions(HoverOptions),
+}
+impl From<bool> for HoverProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<HoverOptions> for HoverProvider {
+    fn from(v: HoverOptions) -> Self {
+        Self::HoverOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Id {
+    Int(i32),
+    String(String),
+}
+impl From<i32> for Id {
+    fn from(v: i32) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<String> for Id {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Id {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Id {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Id {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Id {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ImplementationPartialResponse {
+    LocationList(Vec<Location>),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Vec<Location>> for ImplementationPartialResponse {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for ImplementationPartialResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ImplementationProvider {
+    Bool(bool),
+    ImplementationOptions(ImplementationOptions),
+    ImplementationRegistrationOptions(ImplementationRegistrationOptions),
+}
+impl From<bool> for ImplementationProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<ImplementationOptions> for ImplementationProvider {
+    fn from(v: ImplementationOptions) -> Self {
+        Self::ImplementationOptions(v)
+    }
+}
+impl From<ImplementationRegistrationOptions> for ImplementationProvider {
+    fn from(v: ImplementationRegistrationOptions) -> Self {
+        Self::ImplementationRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ImplementationResponse {
+    Definition(Definition),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Definition> for ImplementationResponse {
+    fn from(v: Definition) -> Self {
+        Self::Definition(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for ImplementationResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum InlayHintProvider {
+    Bool(bool),
+    InlayHintOptions(InlayHintOptions),
+    InlayHintRegistrationOptions(InlayHintRegistrationOptions),
+}
+impl From<bool> for InlayHintProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<InlayHintOptions> for InlayHintProvider {
+    fn from(v: InlayHintOptions) -> Self {
+        Self::InlayHintOptions(v)
+    }
+}
+impl From<InlayHintRegistrationOptions> for InlayHintProvider {
+    fn from(v: InlayHintRegistrationOptions) -> Self {
+        Self::InlayHintRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum InlineCompletionProvider {
+    Bool(bool),
+    InlineCompletionOptions(InlineCompletionOptions),
+}
+impl From<bool> for InlineCompletionProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<InlineCompletionOptions> for InlineCompletionProvider {
+    fn from(v: InlineCompletionOptions) -> Self {
+        Self::InlineCompletionOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum InlineCompletionResponse {
+    InlineCompletionList(InlineCompletionList),
+    InlineCompletionItemList(Vec<InlineCompletionItem>),
+}
+impl From<InlineCompletionList> for InlineCompletionResponse {
+    fn from(v: InlineCompletionList) -> Self {
+        Self::InlineCompletionList(v)
+    }
+}
+impl From<Vec<InlineCompletionItem>> for InlineCompletionResponse {
+    fn from(v: Vec<InlineCompletionItem>) -> Self {
+        Self::InlineCompletionItemList(v)
+    }
+}
+
+/// Inline value information can be provided by different means:
+/// - directly as a text value (class InlineValueText).
+/// - as a name to use for a variable lookup (class InlineValueVariableLookup)
+/// - as an evaluatable expression (class InlineValueEvaluatableExpression)
+/// The InlineValue types combines all inline value types into one type.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum InlineValue {
+    Text(InlineValueText),
+    VariableLookup(InlineValueVariableLookup),
+    EvaluatableExpression(InlineValueEvaluatableExpression),
+}
+impl From<InlineValueText> for InlineValue {
+    fn from(v: InlineValueText) -> Self {
+        Self::Text(v)
+    }
+}
+impl From<InlineValueVariableLookup> for InlineValue {
+    fn from(v: InlineValueVariableLookup) -> Self {
+        Self::VariableLookup(v)
+    }
+}
+impl From<InlineValueEvaluatableExpression> for InlineValue {
+    fn from(v: InlineValueEvaluatableExpression) -> Self {
+        Self::EvaluatableExpression(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum InlineValueProvider {
+    Bool(bool),
+    InlineValueOptions(InlineValueOptions),
+    InlineValueRegistrationOptions(InlineValueRegistrationOptions),
+}
+impl From<bool> for InlineValueProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<InlineValueOptions> for InlineValueProvider {
+    fn from(v: InlineValueOptions) -> Self {
+        Self::InlineValueOptions(v)
+    }
+}
+impl From<InlineValueRegistrationOptions> for InlineValueProvider {
+    fn from(v: InlineValueRegistrationOptions) -> Self {
+        Self::InlineValueRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum InsertText {
+    String(String),
+    StringValue(StringValue),
+}
+impl From<String> for InsertText {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for InsertText {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for InsertText {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for InsertText {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for InsertText {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<StringValue> for InsertText {
+    fn from(v: StringValue) -> Self {
+        Self::StringValue(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum InlayHintLabel {
+    String(String),
+    InlayHintLabelPartList(Vec<InlayHintLabelPart>),
+}
+impl From<String> for InlayHintLabel {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for InlayHintLabel {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for InlayHintLabel {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for InlayHintLabel {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for InlayHintLabel {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Vec<InlayHintLabelPart>> for InlayHintLabel {
+    fn from(v: Vec<InlayHintLabelPart>) -> Self {
+        Self::InlayHintLabelPartList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum LinkedEditingRangeProvider {
+    Bool(bool),
+    LinkedEditingRangeOptions(LinkedEditingRangeOptions),
+    LinkedEditingRangeRegistrationOptions(LinkedEditingRangeRegistrationOptions),
+}
+impl From<bool> for LinkedEditingRangeProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<LinkedEditingRangeOptions> for LinkedEditingRangeProvider {
+    fn from(v: LinkedEditingRangeOptions) -> Self {
+        Self::LinkedEditingRangeOptions(v)
+    }
+}
+impl From<LinkedEditingRangeRegistrationOptions> for LinkedEditingRangeProvider {
+    fn from(v: LinkedEditingRangeRegistrationOptions) -> Self {
+        Self::LinkedEditingRangeRegistrationOptions(v)
+    }
+}
+
+/// MarkedString can be used to render human readable text. It is either a markdown string
+/// or a code-block that provides a language and a code snippet. The language identifier
+/// is semantically equal to the optional language identifier in fenced code blocks in GitHub
+/// issues. See https://help.github.com/articles/creating-and-highlighting-code-blocks/#syntax-highlighting
+///
+/// The pair of a language and a value is an equivalent to markdown:
+/// ```${language}
+/// ${value}
+/// ```
+///
+/// Note that markdown strings will be sanitized - that means html will be escaped.
+/// @deprecated use MarkupContent instead.
+#[deprecated(note = "use MarkupContent instead.")]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum MarkedString {
+    String(String),
+    MarkedStringWithLanguage(MarkedStringWithLanguage),
+}
+impl From<String> for MarkedString {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for MarkedString {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for MarkedString {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for MarkedString {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for MarkedString {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<MarkedStringWithLanguage> for MarkedString {
+    fn from(v: MarkedStringWithLanguage) -> Self {
+        Self::MarkedStringWithLanguage(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Message {
+    String(String),
+    MarkupContent(MarkupContent),
+}
+impl From<String> for Message {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Message {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Message {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Message {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Message {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<MarkupContent> for Message {
+    fn from(v: MarkupContent) -> Self {
+        Self::MarkupContent(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum MonikerProvider {
+    Bool(bool),
+    MonikerOptions(MonikerOptions),
+    MonikerRegistrationOptions(MonikerRegistrationOptions),
+}
+impl From<bool> for MonikerProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<MonikerOptions> for MonikerProvider {
+    fn from(v: MonikerOptions) -> Self {
+        Self::MonikerOptions(v)
+    }
+}
+impl From<MonikerRegistrationOptions> for MonikerProvider {
+    fn from(v: MonikerRegistrationOptions) -> Self {
+        Self::MonikerRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Notebook {
+    String(String),
+    NotebookDocumentFilter(NotebookDocumentFilter),
+}
+impl From<String> for Notebook {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Notebook {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Notebook {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Notebook {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Notebook {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<NotebookDocumentFilter> for Notebook {
+    fn from(v: NotebookDocumentFilter) -> Self {
+        Self::NotebookDocumentFilter(v)
+    }
+}
+
+/// A notebook document filter denotes a notebook document by
+/// different properties. The properties will be match
+/// against the notebook's URI (same as with documents)
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum NotebookDocumentFilter {
+    NotebookType(NotebookDocumentFilterNotebookType),
+    Scheme(NotebookDocumentFilterScheme),
+    Pattern(NotebookDocumentFilterPattern),
+}
+impl From<NotebookDocumentFilterNotebookType> for NotebookDocumentFilter {
+    fn from(v: NotebookDocumentFilterNotebookType) -> Self {
+        Self::NotebookType(v)
+    }
+}
+impl From<NotebookDocumentFilterScheme> for NotebookDocumentFilter {
+    fn from(v: NotebookDocumentFilterScheme) -> Self {
+        Self::Scheme(v)
+    }
+}
+impl From<NotebookDocumentFilterPattern> for NotebookDocumentFilter {
+    fn from(v: NotebookDocumentFilterPattern) -> Self {
+        Self::Pattern(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum NotebookDocumentSync {
+    Options(NotebookDocumentSyncOptions),
+    RegistrationOptions(NotebookDocumentSyncRegistrationOptions),
+}
+impl From<NotebookDocumentSyncOptions> for NotebookDocumentSync {
+    fn from(v: NotebookDocumentSyncOptions) -> Self {
+        Self::Options(v)
+    }
+}
+impl From<NotebookDocumentSyncRegistrationOptions> for NotebookDocumentSync {
+    fn from(v: NotebookDocumentSyncRegistrationOptions) -> Self {
+        Self::RegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum NotebookSelector {
+    NotebookDocumentFilterWithNotebook(NotebookDocumentFilterWithNotebook),
+    NotebookDocumentFilterWithCells(NotebookDocumentFilterWithCells),
+}
+impl From<NotebookDocumentFilterWithNotebook> for NotebookSelector {
+    fn from(v: NotebookDocumentFilterWithNotebook) -> Self {
+        Self::NotebookDocumentFilterWithNotebook(v)
+    }
+}
+impl From<NotebookDocumentFilterWithCells> for NotebookSelector {
+    fn from(v: NotebookDocumentFilterWithCells) -> Self {
+        Self::NotebookDocumentFilterWithCells(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ParameterInformationLabel {
+    String(String),
+    Tuple((u32, u32)),
+}
+impl From<String> for ParameterInformationLabel {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for ParameterInformationLabel {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for ParameterInformationLabel {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for ParameterInformationLabel {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for ParameterInformationLabel {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<(u32, u32)> for ParameterInformationLabel {
+    fn from(v: (u32, u32)) -> Self {
+        Self::Tuple(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum PrepareRenameResult {
+    Range(Range),
+    Placeholder(PrepareRenamePlaceholder),
+    DefaultBehavior(PrepareRenameDefaultBehavior),
+}
+impl From<Range> for PrepareRenameResult {
+    fn from(v: Range) -> Self {
+        Self::Range(v)
+    }
+}
+impl From<PrepareRenamePlaceholder> for PrepareRenameResult {
+    fn from(v: PrepareRenamePlaceholder) -> Self {
+        Self::Placeholder(v)
+    }
+}
+impl From<PrepareRenameDefaultBehavior> for PrepareRenameResult {
+    fn from(v: PrepareRenameDefaultBehavior) -> Self {
+        Self::DefaultBehavior(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum ProgressToken {
+    Int(i32),
+    String(String),
+}
+impl From<i32> for ProgressToken {
+    fn from(v: i32) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<String> for ProgressToken {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for ProgressToken {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for ProgressToken {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for ProgressToken {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for ProgressToken {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum ReferencesProvider {
+    Bool(bool),
+    ReferenceOptions(ReferenceOptions),
+}
+impl From<bool> for ReferencesProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<ReferenceOptions> for ReferencesProvider {
+    fn from(v: ReferenceOptions) -> Self {
+        Self::ReferenceOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum RelatedDocument {
+    FullDocumentDiagnosticReport(FullDocumentDiagnosticReport),
+    UnchangedDocumentDiagnosticReport(UnchangedDocumentDiagnosticReport),
+}
+impl From<FullDocumentDiagnosticReport> for RelatedDocument {
+    fn from(v: FullDocumentDiagnosticReport) -> Self {
+        Self::FullDocumentDiagnosticReport(v)
+    }
+}
+impl From<UnchangedDocumentDiagnosticReport> for RelatedDocument {
+    fn from(v: UnchangedDocumentDiagnosticReport) -> Self {
+        Self::UnchangedDocumentDiagnosticReport(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum RenameProvider {
+    Bool(bool),
+    RenameOptions(RenameOptions),
+}
+impl From<bool> for RenameProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<RenameOptions> for RenameProvider {
+    fn from(v: RenameOptions) -> Self {
+        Self::RenameOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum RootPath {
+    String(String),
+    Null,
+}
+impl From<String> for RootPath {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for RootPath {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for RootPath {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for RootPath {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for RootPath {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<()> for RootPath {
+    fn from((): ()) -> Self {
+        Self::Null
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum Save {
+    Bool(bool),
+    SaveOptions(SaveOptions),
+}
+impl From<bool> for Save {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<SaveOptions> for Save {
+    fn from(v: SaveOptions) -> Self {
+        Self::SaveOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Section {
+    String(String),
+    StringList(Vec<String>),
+}
+impl From<String> for Section {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Section {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Section {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Section {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Section {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Vec<String>> for Section {
+    fn from(v: Vec<String>) -> Self {
+        Self::StringList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum SelectionRangeProvider {
+    Bool(bool),
+    SelectionRangeOptions(SelectionRangeOptions),
+    SelectionRangeRegistrationOptions(SelectionRangeRegistrationOptions),
+}
+impl From<bool> for SelectionRangeProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<SelectionRangeOptions> for SelectionRangeProvider {
+    fn from(v: SelectionRangeOptions) -> Self {
+        Self::SelectionRangeOptions(v)
+    }
+}
+impl From<SelectionRangeRegistrationOptions> for SelectionRangeProvider {
+    fn from(v: SelectionRangeRegistrationOptions) -> Self {
+        Self::SelectionRangeRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum SemanticTokensDeltaPartialResponse {
+    SemanticTokensPartialResult(SemanticTokensPartialResult),
+    SemanticTokensDeltaPartialResult(SemanticTokensDeltaPartialResult),
+}
+impl From<SemanticTokensPartialResult> for SemanticTokensDeltaPartialResponse {
+    fn from(v: SemanticTokensPartialResult) -> Self {
+        Self::SemanticTokensPartialResult(v)
+    }
+}
+impl From<SemanticTokensDeltaPartialResult> for SemanticTokensDeltaPartialResponse {
+    fn from(v: SemanticTokensDeltaPartialResult) -> Self {
+        Self::SemanticTokensDeltaPartialResult(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum SemanticTokensDeltaResponse {
+    SemanticTokens(SemanticTokens),
+    SemanticTokensDelta(SemanticTokensDelta),
+}
+impl From<SemanticTokens> for SemanticTokensDeltaResponse {
+    fn from(v: SemanticTokens) -> Self {
+        Self::SemanticTokens(v)
+    }
+}
+impl From<SemanticTokensDelta> for SemanticTokensDeltaResponse {
+    fn from(v: SemanticTokensDelta) -> Self {
+        Self::SemanticTokensDelta(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(untagged)]
+pub enum SemanticTokensOptionsRange {
+    Bool(bool),
+    Object(LSPObject),
+}
+impl From<bool> for SemanticTokensOptionsRange {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<LSPObject> for SemanticTokensOptionsRange {
+    fn from(v: LSPObject) -> Self {
+        Self::Object(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(untagged)]
+pub enum SemanticTokensProvider {
+    SemanticTokensOptions(SemanticTokensOptions),
+    SemanticTokensRegistrationOptions(SemanticTokensRegistrationOptions),
+}
+impl From<SemanticTokensOptions> for SemanticTokensProvider {
+    fn from(v: SemanticTokensOptions) -> Self {
+        Self::SemanticTokensOptions(v)
+    }
+}
+impl From<SemanticTokensRegistrationOptions> for SemanticTokensProvider {
+    fn from(v: SemanticTokensRegistrationOptions) -> Self {
+        Self::SemanticTokensRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TextDocumentContent {
+    Options(TextDocumentContentOptions),
+    RegistrationOptions(TextDocumentContentRegistrationOptions),
+}
+impl From<TextDocumentContentOptions> for TextDocumentContent {
+    fn from(v: TextDocumentContentOptions) -> Self {
+        Self::Options(v)
+    }
+}
+impl From<TextDocumentContentRegistrationOptions> for TextDocumentContent {
+    fn from(v: TextDocumentContentRegistrationOptions) -> Self {
+        Self::RegistrationOptions(v)
+    }
+}
+
+/// An event describing a change to a text document. If only a text is provided
+/// it is considered to be the full content of the document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TextDocumentContentChangeEvent {
+    TextDocumentContentChangePartial(TextDocumentContentChangePartial),
+    TextDocumentContentChangeWholeDocument(TextDocumentContentChangeWholeDocument),
+}
+impl From<TextDocumentContentChangePartial> for TextDocumentContentChangeEvent {
+    fn from(v: TextDocumentContentChangePartial) -> Self {
+        Self::TextDocumentContentChangePartial(v)
+    }
+}
+impl From<TextDocumentContentChangeWholeDocument> for TextDocumentContentChangeEvent {
+    fn from(v: TextDocumentContentChangeWholeDocument) -> Self {
+        Self::TextDocumentContentChangeWholeDocument(v)
+    }
+}
+
+/// A document filter denotes a document by different properties like
+/// the [language][`TextDocument::languageId`], the [scheme][`Uri::scheme`] of
+/// its resource, or a glob-pattern that is applied to the [path][`TextDocument::fileName`].
+///
+/// Glob patterns can have the following syntax:
+/// - `*` to match zero or more characters in a path segment
+/// - `?` to match on one character in a path segment
+/// - `**` to match any number of path segments, including none
+/// - `{}` to group sub patterns into an OR expression. (e.g. `**/*.{ts,js}` matches all TypeScript and JavaScript files)
+/// - `[]` to declare a range of characters to match in a path segment (e.g., `example.[0-9]` to match on `example.0`, `example.1`, …)
+/// - `[!...]` to negate a range of characters to match in a path segment (e.g., `example.[!0-9]` to match on `example.a`, `example.b`, but not `example.0`)
+///
+/// @sample A language filter that applies to typescript files on disk: `{ language: 'typescript', scheme: 'file' }`
+/// @sample A language filter that applies to all package.json paths: `{ language: 'json', pattern: '**package.json' }`
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TextDocumentFilter {
+    Language(TextDocumentFilterLanguage),
+    Scheme(TextDocumentFilterScheme),
+    Pattern(TextDocumentFilterPattern),
+}
+impl From<TextDocumentFilterLanguage> for TextDocumentFilter {
+    fn from(v: TextDocumentFilterLanguage) -> Self {
+        Self::Language(v)
+    }
+}
+impl From<TextDocumentFilterScheme> for TextDocumentFilter {
+    fn from(v: TextDocumentFilterScheme) -> Self {
+        Self::Scheme(v)
+    }
+}
+impl From<TextDocumentFilterPattern> for TextDocumentFilter {
+    fn from(v: TextDocumentFilterPattern) -> Self {
+        Self::Pattern(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum TextDocumentSync {
+    Options(TextDocumentSyncOptions),
+    Kind(TextDocumentSyncKind),
+}
+impl From<TextDocumentSyncOptions> for TextDocumentSync {
+    fn from(v: TextDocumentSyncOptions) -> Self {
+        Self::Options(v)
+    }
+}
+impl From<TextDocumentSyncKind> for TextDocumentSync {
+    fn from(v: TextDocumentSyncKind) -> Self {
+        Self::Kind(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum Tooltip {
+    String(String),
+    MarkupContent(MarkupContent),
+}
+impl From<String> for Tooltip {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+impl From<&str> for Tooltip {
+    fn from(v: &str) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<char> for Tooltip {
+    fn from(v: char) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Box<str>> for Tooltip {
+    fn from(v: Box<str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<Cow<'_, str>> for Tooltip {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::String(v.into())
+    }
+}
+impl From<MarkupContent> for Tooltip {
+    fn from(v: MarkupContent) -> Self {
+        Self::MarkupContent(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TypeDefinitionPartialResponse {
+    LocationList(Vec<Location>),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Vec<Location>> for TypeDefinitionPartialResponse {
+    fn from(v: Vec<Location>) -> Self {
+        Self::LocationList(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for TypeDefinitionPartialResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TypeDefinitionProvider {
+    Bool(bool),
+    TypeDefinitionOptions(TypeDefinitionOptions),
+    TypeDefinitionRegistrationOptions(TypeDefinitionRegistrationOptions),
+}
+impl From<bool> for TypeDefinitionProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<TypeDefinitionOptions> for TypeDefinitionProvider {
+    fn from(v: TypeDefinitionOptions) -> Self {
+        Self::TypeDefinitionOptions(v)
+    }
+}
+impl From<TypeDefinitionRegistrationOptions> for TypeDefinitionProvider {
+    fn from(v: TypeDefinitionRegistrationOptions) -> Self {
+        Self::TypeDefinitionRegistrationOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TypeDefinitionResponse {
+    Definition(Definition),
+    DefinitionLinkList(Vec<DefinitionLink>),
+}
+impl From<Definition> for TypeDefinitionResponse {
+    fn from(v: Definition) -> Self {
+        Self::Definition(v)
+    }
+}
+impl From<Vec<DefinitionLink>> for TypeDefinitionResponse {
+    fn from(v: Vec<DefinitionLink>) -> Self {
+        Self::DefinitionLinkList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum TypeHierarchyProvider {
+    Bool(bool),
+    TypeHierarchyOptions(TypeHierarchyOptions),
+    TypeHierarchyRegistrationOptions(TypeHierarchyRegistrationOptions),
+}
+impl From<bool> for TypeHierarchyProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<TypeHierarchyOptions> for TypeHierarchyProvider {
+    fn from(v: TypeHierarchyOptions) -> Self {
+        Self::TypeHierarchyOptions(v)
+    }
+}
+impl From<TypeHierarchyRegistrationOptions> for TypeHierarchyProvider {
+    fn from(v: TypeHierarchyRegistrationOptions) -> Self {
+        Self::TypeHierarchyRegistrationOptions(v)
+    }
+}
+
+/// A workspace diagnostic document report.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum WorkspaceDocumentDiagnosticReport {
+    WorkspaceFullDocumentDiagnosticReport(WorkspaceFullDocumentDiagnosticReport),
+    WorkspaceUnchangedDocumentDiagnosticReport(WorkspaceUnchangedDocumentDiagnosticReport),
+}
+impl From<WorkspaceFullDocumentDiagnosticReport> for WorkspaceDocumentDiagnosticReport {
+    fn from(v: WorkspaceFullDocumentDiagnosticReport) -> Self {
+        Self::WorkspaceFullDocumentDiagnosticReport(v)
+    }
+}
+impl From<WorkspaceUnchangedDocumentDiagnosticReport> for WorkspaceDocumentDiagnosticReport {
+    fn from(v: WorkspaceUnchangedDocumentDiagnosticReport) -> Self {
+        Self::WorkspaceUnchangedDocumentDiagnosticReport(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum WorkspaceFolders {
+    WorkspaceFolderList(Vec<WorkspaceFolder>),
+    Null,
+}
+impl From<Vec<WorkspaceFolder>> for WorkspaceFolders {
+    fn from(v: Vec<WorkspaceFolder>) -> Self {
+        Self::WorkspaceFolderList(v)
+    }
+}
+impl From<()> for WorkspaceFolders {
+    fn from((): ()) -> Self {
+        Self::Null
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(untagged)]
+pub enum WorkspaceSymbolLocation {
+    Location(Location),
+    LocationUriOnly(LocationUriOnly),
+}
+impl From<Location> for WorkspaceSymbolLocation {
+    fn from(v: Location) -> Self {
+        Self::Location(v)
+    }
+}
+impl From<LocationUriOnly> for WorkspaceSymbolLocation {
+    fn from(v: LocationUriOnly) -> Self {
+        Self::LocationUriOnly(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum WorkspaceSymbolPartialResponse {
+    SymbolInformationList(Vec<SymbolInformation>),
+    WorkspaceSymbolList(Vec<WorkspaceSymbol>),
+}
+impl From<Vec<SymbolInformation>> for WorkspaceSymbolPartialResponse {
+    fn from(v: Vec<SymbolInformation>) -> Self {
+        Self::SymbolInformationList(v)
+    }
+}
+impl From<Vec<WorkspaceSymbol>> for WorkspaceSymbolPartialResponse {
+    fn from(v: Vec<WorkspaceSymbol>) -> Self {
+        Self::WorkspaceSymbolList(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Copy)]
+#[serde(untagged)]
+pub enum WorkspaceSymbolProvider {
+    Bool(bool),
+    WorkspaceSymbolOptions(WorkspaceSymbolOptions),
+}
+impl From<bool> for WorkspaceSymbolProvider {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<WorkspaceSymbolOptions> for WorkspaceSymbolProvider {
+    fn from(v: WorkspaceSymbolOptions) -> Self {
+        Self::WorkspaceSymbolOptions(v)
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(untagged)]
+pub enum WorkspaceSymbolResponse {
+    SymbolInformationList(Vec<SymbolInformation>),
+    WorkspaceSymbolList(Vec<WorkspaceSymbol>),
+}
+impl From<Vec<SymbolInformation>> for WorkspaceSymbolResponse {
+    fn from(v: Vec<SymbolInformation>) -> Self {
+        Self::SymbolInformationList(v)
+    }
+}
+impl From<Vec<WorkspaceSymbol>> for WorkspaceSymbolResponse {
+    fn from(v: Vec<WorkspaceSymbol>) -> Self {
+        Self::WorkspaceSymbolList(v)
+    }
+}
+
+/// A set of predefined token types. This set is not fixed
+/// an clients can specify additional token types via the
+/// corresponding client capabilities.
 ///
 /// @since 3.16.0
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum SemanticTokenTypes {
+    Namespace,
+    /// Represents a generic type. Acts as a fallback for types which can't be mapped to
+    /// a specific type like class or enum.
+    Type,
+    Class,
+    Enum,
+    Interface,
+    Struct,
+    TypeParameter,
+    Parameter,
+    Variable,
+    Property,
+    EnumMember,
+    Event,
+    Function,
+    Method,
+    Macro,
+    Keyword,
+    Modifier,
+    Comment,
+    String,
+    Number,
+    Regexp,
+    Operator,
+    /// @since 3.17.0
+    Decorator,
+    /// @since 3.18.0
+    Label,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<SemanticTokenTypes> for String {
+    fn from(e: SemanticTokenTypes) -> Self {
+        match e {
+            SemanticTokenTypes::Namespace => "namespace".to_string(),
+            SemanticTokenTypes::Type => "type".to_string(),
+            SemanticTokenTypes::Class => "class".to_string(),
+            SemanticTokenTypes::Enum => "enum".to_string(),
+            SemanticTokenTypes::Interface => "interface".to_string(),
+            SemanticTokenTypes::Struct => "struct".to_string(),
+            SemanticTokenTypes::TypeParameter => "typeParameter".to_string(),
+            SemanticTokenTypes::Parameter => "parameter".to_string(),
+            SemanticTokenTypes::Variable => "variable".to_string(),
+            SemanticTokenTypes::Property => "property".to_string(),
+            SemanticTokenTypes::EnumMember => "enumMember".to_string(),
+            SemanticTokenTypes::Event => "event".to_string(),
+            SemanticTokenTypes::Function => "function".to_string(),
+            SemanticTokenTypes::Method => "method".to_string(),
+            SemanticTokenTypes::Macro => "macro".to_string(),
+            SemanticTokenTypes::Keyword => "keyword".to_string(),
+            SemanticTokenTypes::Modifier => "modifier".to_string(),
+            SemanticTokenTypes::Comment => "comment".to_string(),
+            SemanticTokenTypes::String => "string".to_string(),
+            SemanticTokenTypes::Number => "number".to_string(),
+            SemanticTokenTypes::Regexp => "regexp".to_string(),
+            SemanticTokenTypes::Operator => "operator".to_string(),
+            SemanticTokenTypes::Decorator => "decorator".to_string(),
+            SemanticTokenTypes::Label => "label".to_string(),
+            SemanticTokenTypes::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for SemanticTokenTypes {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "namespace" => Self::Namespace,
+            "type" => Self::Type,
+            "class" => Self::Class,
+            "enum" => Self::Enum,
+            "interface" => Self::Interface,
+            "struct" => Self::Struct,
+            "typeParameter" => Self::TypeParameter,
+            "parameter" => Self::Parameter,
+            "variable" => Self::Variable,
+            "property" => Self::Property,
+            "enumMember" => Self::EnumMember,
+            "event" => Self::Event,
+            "function" => Self::Function,
+            "method" => Self::Method,
+            "macro" => Self::Macro,
+            "keyword" => Self::Keyword,
+            "modifier" => Self::Modifier,
+            "comment" => Self::Comment,
+            "string" => Self::String,
+            "number" => Self::Number,
+            "regexp" => Self::Regexp,
+            "operator" => Self::Operator,
+            "decorator" => Self::Decorator,
+            "label" => Self::Label,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl SemanticTokenTypes {
+    /// Create a custom `SemanticTokenTypes` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for SemanticTokenTypes {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "namespace" => Self::Namespace,
+            "type" => Self::Type,
+            "class" => Self::Class,
+            "enum" => Self::Enum,
+            "interface" => Self::Interface,
+            "struct" => Self::Struct,
+            "typeParameter" => Self::TypeParameter,
+            "parameter" => Self::Parameter,
+            "variable" => Self::Variable,
+            "property" => Self::Property,
+            "enumMember" => Self::EnumMember,
+            "event" => Self::Event,
+            "function" => Self::Function,
+            "method" => Self::Method,
+            "macro" => Self::Macro,
+            "keyword" => Self::Keyword,
+            "modifier" => Self::Modifier,
+            "comment" => Self::Comment,
+            "string" => Self::String,
+            "number" => Self::Number,
+            "regexp" => Self::Regexp,
+            "operator" => Self::Operator,
+            "decorator" => Self::Decorator,
+            "label" => Self::Label,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for SemanticTokenTypes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl SemanticTokenTypes {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Namespace => "namespace",
+            Self::Type => "type",
+            Self::Class => "class",
+            Self::Enum => "enum",
+            Self::Interface => "interface",
+            Self::Struct => "struct",
+            Self::TypeParameter => "typeParameter",
+            Self::Parameter => "parameter",
+            Self::Variable => "variable",
+            Self::Property => "property",
+            Self::EnumMember => "enumMember",
+            Self::Event => "event",
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Macro => "macro",
+            Self::Keyword => "keyword",
+            Self::Modifier => "modifier",
+            Self::Comment => "comment",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Regexp => "regexp",
+            Self::Operator => "operator",
+            Self::Decorator => "decorator",
+            Self::Label => "label",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// A set of predefined token modifiers. This set is not fixed
+/// an clients can specify additional token types via the
+/// corresponding client capabilities.
+///
+/// @since 3.16.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum SemanticTokenModifiers {
+    Declaration,
+    Definition,
+    Readonly,
+    Static,
+    Deprecated,
+    Abstract,
+    Async,
+    Modification,
+    Documentation,
+    DefaultLibrary,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<SemanticTokenModifiers> for String {
+    fn from(e: SemanticTokenModifiers) -> Self {
+        match e {
+            SemanticTokenModifiers::Declaration => "declaration".to_string(),
+            SemanticTokenModifiers::Definition => "definition".to_string(),
+            SemanticTokenModifiers::Readonly => "readonly".to_string(),
+            SemanticTokenModifiers::Static => "static".to_string(),
+            SemanticTokenModifiers::Deprecated => "deprecated".to_string(),
+            SemanticTokenModifiers::Abstract => "abstract".to_string(),
+            SemanticTokenModifiers::Async => "async".to_string(),
+            SemanticTokenModifiers::Modification => "modification".to_string(),
+            SemanticTokenModifiers::Documentation => "documentation".to_string(),
+            SemanticTokenModifiers::DefaultLibrary => "defaultLibrary".to_string(),
+            SemanticTokenModifiers::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for SemanticTokenModifiers {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "declaration" => Self::Declaration,
+            "definition" => Self::Definition,
+            "readonly" => Self::Readonly,
+            "static" => Self::Static,
+            "deprecated" => Self::Deprecated,
+            "abstract" => Self::Abstract,
+            "async" => Self::Async,
+            "modification" => Self::Modification,
+            "documentation" => Self::Documentation,
+            "defaultLibrary" => Self::DefaultLibrary,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl SemanticTokenModifiers {
+    /// Create a custom `SemanticTokenModifiers` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for SemanticTokenModifiers {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "declaration" => Self::Declaration,
+            "definition" => Self::Definition,
+            "readonly" => Self::Readonly,
+            "static" => Self::Static,
+            "deprecated" => Self::Deprecated,
+            "abstract" => Self::Abstract,
+            "async" => Self::Async,
+            "modification" => Self::Modification,
+            "documentation" => Self::Documentation,
+            "defaultLibrary" => Self::DefaultLibrary,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for SemanticTokenModifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl SemanticTokenModifiers {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Declaration => "declaration",
+            Self::Definition => "definition",
+            Self::Readonly => "readonly",
+            Self::Static => "static",
+            Self::Deprecated => "deprecated",
+            Self::Abstract => "abstract",
+            Self::Async => "async",
+            Self::Modification => "modification",
+            Self::Documentation => "documentation",
+            Self::DefaultLibrary => "defaultLibrary",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// The document diagnostic report kinds.
+///
+/// @since 3.17.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum DocumentDiagnosticReportKind {
+    /// A diagnostic report with a full
+    /// set of problems.
+    Full,
+    /// A report indicating that the last
+    /// returned report is still accurate.
+    Unchanged,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<DocumentDiagnosticReportKind> for String {
+    fn from(e: DocumentDiagnosticReportKind) -> Self {
+        match e {
+            DocumentDiagnosticReportKind::Full => "full".to_string(),
+            DocumentDiagnosticReportKind::Unchanged => "unchanged".to_string(),
+            DocumentDiagnosticReportKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for DocumentDiagnosticReportKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "full" => Self::Full,
+            "unchanged" => Self::Unchanged,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl DocumentDiagnosticReportKind {
+    /// Create a custom `DocumentDiagnosticReportKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for DocumentDiagnosticReportKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "full" => Self::Full,
+            "unchanged" => Self::Unchanged,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for DocumentDiagnosticReportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl DocumentDiagnosticReportKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Full => "full",
+            Self::Unchanged => "unchanged",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// A set of predefined range kinds.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum FoldingRangeKind {
+    /// Folding range for a comment
+    Comment,
+    /// Folding range for an import or include
+    Imports,
+    /// Folding range for a region (e.g. `#region`)
+    Region,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<FoldingRangeKind> for String {
+    fn from(e: FoldingRangeKind) -> Self {
+        match e {
+            FoldingRangeKind::Comment => "comment".to_string(),
+            FoldingRangeKind::Imports => "imports".to_string(),
+            FoldingRangeKind::Region => "region".to_string(),
+            FoldingRangeKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for FoldingRangeKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "comment" => Self::Comment,
+            "imports" => Self::Imports,
+            "region" => Self::Region,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl FoldingRangeKind {
+    /// Create a custom `FoldingRangeKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for FoldingRangeKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "comment" => Self::Comment,
+            "imports" => Self::Imports,
+            "region" => Self::Region,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for FoldingRangeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl FoldingRangeKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Comment => "comment",
+            Self::Imports => "imports",
+            Self::Region => "region",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// A symbol kind.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum SymbolKind {
+    File,
+    Module,
+    Namespace,
+    Package,
+    Class,
+    Method,
+    Property,
+    Field,
+    Constructor,
+    Enum,
+    Interface,
+    Function,
+    Variable,
+    Constant,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    Key,
+    Null,
+    EnumMember,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+
+impl SymbolKind {
+    #[inline]
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::File,
+            Self::Module,
+            Self::Namespace,
+            Self::Package,
+            Self::Class,
+            Self::Method,
+            Self::Property,
+            Self::Field,
+            Self::Constructor,
+            Self::Enum,
+            Self::Interface,
+            Self::Function,
+            Self::Variable,
+            Self::Constant,
+            Self::String,
+            Self::Number,
+            Self::Boolean,
+            Self::Array,
+            Self::Object,
+            Self::Key,
+            Self::Null,
+            Self::EnumMember,
+            Self::Struct,
+            Self::Event,
+            Self::Operator,
+            Self::TypeParameter,
+        ]
+    }
+}
+
+impl From<SymbolKind> for u32 {
+    fn from(e: SymbolKind) -> Self {
+        match e {
+            SymbolKind::File => 1u32,
+            SymbolKind::Module => 2u32,
+            SymbolKind::Namespace => 3u32,
+            SymbolKind::Package => 4u32,
+            SymbolKind::Class => 5u32,
+            SymbolKind::Method => 6u32,
+            SymbolKind::Property => 7u32,
+            SymbolKind::Field => 8u32,
+            SymbolKind::Constructor => 9u32,
+            SymbolKind::Enum => 10u32,
+            SymbolKind::Interface => 11u32,
+            SymbolKind::Function => 12u32,
+            SymbolKind::Variable => 13u32,
+            SymbolKind::Constant => 14u32,
+            SymbolKind::String => 15u32,
+            SymbolKind::Number => 16u32,
+            SymbolKind::Boolean => 17u32,
+            SymbolKind::Array => 18u32,
+            SymbolKind::Object => 19u32,
+            SymbolKind::Key => 20u32,
+            SymbolKind::Null => 21u32,
+            SymbolKind::EnumMember => 22u32,
+            SymbolKind::Struct => 23u32,
+            SymbolKind::Event => 24u32,
+            SymbolKind::Operator => 25u32,
+            SymbolKind::TypeParameter => 26u32,
+            SymbolKind::Custom(any) => any,
+        }
+    }
+}
+
+impl From<u32> for SymbolKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::File,
+            2u32 => Self::Module,
+            3u32 => Self::Namespace,
+            4u32 => Self::Package,
+            5u32 => Self::Class,
+            6u32 => Self::Method,
+            7u32 => Self::Property,
+            8u32 => Self::Field,
+            9u32 => Self::Constructor,
+            10u32 => Self::Enum,
+            11u32 => Self::Interface,
+            12u32 => Self::Function,
+            13u32 => Self::Variable,
+            14u32 => Self::Constant,
+            15u32 => Self::String,
+            16u32 => Self::Number,
+            17u32 => Self::Boolean,
+            18u32 => Self::Array,
+            19u32 => Self::Object,
+            20u32 => Self::Key,
+            21u32 => Self::Null,
+            22u32 => Self::EnumMember,
+            23u32 => Self::Struct,
+            24u32 => Self::Event,
+            25u32 => Self::Operator,
+            26u32 => Self::TypeParameter,
+            _ => Self::Custom(v),
+        }
+    }
+}
+impl SymbolKind {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Module => "module",
+            Self::Namespace => "namespace",
+            Self::Package => "package",
+            Self::Class => "class",
+            Self::Method => "method",
+            Self::Property => "property",
+            Self::Field => "field",
+            Self::Constructor => "construct",
+            Self::Enum => "enum",
+            Self::Interface => "interface",
+            Self::Function => "function",
+            Self::Variable => "variable",
+            Self::Constant => "constant",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Array => "array",
+            Self::Object => "object",
+            Self::Key => "key",
+            Self::Null => "null",
+            Self::EnumMember => "enummem",
+            Self::Struct => "struct",
+            Self::Event => "event",
+            Self::Operator => "operator",
+            Self::TypeParameter => "typeparam",
+            Self::Custom(_custom) => "",
+        }
+    }
+}
+
+/// Symbol tags are extra annotations that tweak the rendering of a symbol.
+///
+/// @since 3.16
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum SymbolTag {
+    /// Render a symbol as obsolete, usually using a strike-out.
+    Deprecated,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<SymbolTag> for u32 {
+    fn from(e: SymbolTag) -> Self {
+        match e {
+            SymbolTag::Deprecated => 1u32,
+            SymbolTag::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for SymbolTag {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Deprecated,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Moniker uniqueness level to define scope of the moniker.
+///
+/// @since 3.16.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum UniquenessLevel {
+    /// The moniker is only unique inside a document
+    Document,
+    /// The moniker is unique inside a project for which a dump got created
+    Project,
+    /// The moniker is unique inside the group to which a project belongs
+    Group,
+    /// The moniker is unique inside the moniker scheme.
+    Scheme,
+    /// The moniker is globally unique
+    Global,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<UniquenessLevel> for String {
+    fn from(e: UniquenessLevel) -> Self {
+        match e {
+            UniquenessLevel::Document => "document".to_string(),
+            UniquenessLevel::Project => "project".to_string(),
+            UniquenessLevel::Group => "group".to_string(),
+            UniquenessLevel::Scheme => "scheme".to_string(),
+            UniquenessLevel::Global => "global".to_string(),
+            UniquenessLevel::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for UniquenessLevel {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "document" => Self::Document,
+            "project" => Self::Project,
+            "group" => Self::Group,
+            "scheme" => Self::Scheme,
+            "global" => Self::Global,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl UniquenessLevel {
+    /// Create a custom `UniquenessLevel` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for UniquenessLevel {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "document" => Self::Document,
+            "project" => Self::Project,
+            "group" => Self::Group,
+            "scheme" => Self::Scheme,
+            "global" => Self::Global,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for UniquenessLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl UniquenessLevel {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Document => "document",
+            Self::Project => "project",
+            Self::Group => "group",
+            Self::Scheme => "scheme",
+            Self::Global => "global",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// The moniker kind.
+///
+/// @since 3.16.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum MonikerKind {
+    /// The moniker represent a symbol that is imported into a project
+    Import,
+    /// The moniker represents a symbol that is exported from a project
+    Export,
+    /// The moniker represents a symbol that is local to a project (e.g. a local
+    /// variable of a function, a class not visible outside the project, ...)
+    Local,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<MonikerKind> for String {
+    fn from(e: MonikerKind) -> Self {
+        match e {
+            MonikerKind::Import => "import".to_string(),
+            MonikerKind::Export => "export".to_string(),
+            MonikerKind::Local => "local".to_string(),
+            MonikerKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for MonikerKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "import" => Self::Import,
+            "export" => Self::Export,
+            "local" => Self::Local,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl MonikerKind {
+    /// Create a custom `MonikerKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for MonikerKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "import" => Self::Import,
+            "export" => Self::Export,
+            "local" => Self::Local,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for MonikerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl MonikerKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Import => "import",
+            Self::Export => "export",
+            Self::Local => "local",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// Inlay hint kinds.
+///
+/// @since 3.17.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum InlayHintKind {
+    /// An inlay hint that for a type annotation.
+    Type,
+    /// An inlay hint that is for a parameter.
+    Parameter,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<InlayHintKind> for u32 {
+    fn from(e: InlayHintKind) -> Self {
+        match e {
+            InlayHintKind::Type => 1u32,
+            InlayHintKind::Parameter => 2u32,
+            InlayHintKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for InlayHintKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Type,
+            2u32 => Self::Parameter,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// The message type
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum MessageType {
+    /// An error message.
+    Error,
+    /// A warning message.
+    Warning,
+    /// An information message.
+    Info,
+    /// A log message.
+    Log,
+    /// A debug message.
+    ///
+    /// @since 3.18.0
+    Debug,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<MessageType> for u32 {
+    fn from(e: MessageType) -> Self {
+        match e {
+            MessageType::Error => 1u32,
+            MessageType::Warning => 2u32,
+            MessageType::Info => 3u32,
+            MessageType::Log => 4u32,
+            MessageType::Debug => 5u32,
+            MessageType::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for MessageType {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Error,
+            2u32 => Self::Warning,
+            3u32 => Self::Info,
+            4u32 => Self::Log,
+            5u32 => Self::Debug,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Defines how the host (editor) should sync
+/// document changes to the language server.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum TextDocumentSyncKind {
+    /// Documents should not be synced at all.
+    None,
+    /// Documents are synced by always sending the full content
+    /// of the document.
+    Full,
+    /// Documents are synced by sending the full content on open.
+    /// After that only incremental updates to the document are
+    /// send.
+    Incremental,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<TextDocumentSyncKind> for u32 {
+    fn from(e: TextDocumentSyncKind) -> Self {
+        match e {
+            TextDocumentSyncKind::None => 0u32,
+            TextDocumentSyncKind::Full => 1u32,
+            TextDocumentSyncKind::Incremental => 2u32,
+            TextDocumentSyncKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for TextDocumentSyncKind {
+    fn from(v: u32) -> Self {
+        match v {
+            0u32 => Self::None,
+            1u32 => Self::Full,
+            2u32 => Self::Incremental,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Represents reasons why a text document is saved.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum TextDocumentSaveReason {
+    /// Manually triggered, e.g. by the user pressing save, by starting debugging,
+    /// or by an API call.
+    Manual,
+    /// Automatic after a delay.
+    AfterDelay,
+    /// When the editor lost focus.
+    FocusOut,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<TextDocumentSaveReason> for u32 {
+    fn from(e: TextDocumentSaveReason) -> Self {
+        match e {
+            TextDocumentSaveReason::Manual => 1u32,
+            TextDocumentSaveReason::AfterDelay => 2u32,
+            TextDocumentSaveReason::FocusOut => 3u32,
+            TextDocumentSaveReason::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for TextDocumentSaveReason {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Manual,
+            2u32 => Self::AfterDelay,
+            3u32 => Self::FocusOut,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// The kind of a completion entry.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum CompletionItemKind {
+    Text,
+    Method,
+    Function,
+    Constructor,
+    Field,
+    Variable,
+    Class,
+    Interface,
+    Module,
+    Property,
+    Unit,
+    Value,
+    Enum,
+    Keyword,
+    Snippet,
+    Color,
+    File,
+    Reference,
+    Folder,
+    EnumMember,
+    Constant,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+
+impl CompletionItemKind {
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::Text,
+            Self::Method,
+            Self::Function,
+            Self::Constructor,
+            Self::Field,
+            Self::Variable,
+            Self::Class,
+            Self::Interface,
+            Self::Module,
+            Self::Property,
+            Self::Unit,
+            Self::Value,
+            Self::Enum,
+            Self::Keyword,
+            Self::Snippet,
+            Self::Color,
+            Self::File,
+            Self::Reference,
+            Self::Folder,
+            Self::EnumMember,
+            Self::Constant,
+            Self::Struct,
+            Self::Event,
+            Self::Operator,
+            Self::TypeParameter,
+        ]
+    }
+}
+
+impl From<CompletionItemKind> for u32 {
+    fn from(e: CompletionItemKind) -> Self {
+        match e {
+            CompletionItemKind::Text => 1u32,
+            CompletionItemKind::Method => 2u32,
+            CompletionItemKind::Function => 3u32,
+            CompletionItemKind::Constructor => 4u32,
+            CompletionItemKind::Field => 5u32,
+            CompletionItemKind::Variable => 6u32,
+            CompletionItemKind::Class => 7u32,
+            CompletionItemKind::Interface => 8u32,
+            CompletionItemKind::Module => 9u32,
+            CompletionItemKind::Property => 10u32,
+            CompletionItemKind::Unit => 11u32,
+            CompletionItemKind::Value => 12u32,
+            CompletionItemKind::Enum => 13u32,
+            CompletionItemKind::Keyword => 14u32,
+            CompletionItemKind::Snippet => 15u32,
+            CompletionItemKind::Color => 16u32,
+            CompletionItemKind::File => 17u32,
+            CompletionItemKind::Reference => 18u32,
+            CompletionItemKind::Folder => 19u32,
+            CompletionItemKind::EnumMember => 20u32,
+            CompletionItemKind::Constant => 21u32,
+            CompletionItemKind::Struct => 22u32,
+            CompletionItemKind::Event => 23u32,
+            CompletionItemKind::Operator => 24u32,
+            CompletionItemKind::TypeParameter => 25u32,
+            CompletionItemKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for CompletionItemKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Text,
+            2u32 => Self::Method,
+            3u32 => Self::Function,
+            4u32 => Self::Constructor,
+            5u32 => Self::Field,
+            6u32 => Self::Variable,
+            7u32 => Self::Class,
+            8u32 => Self::Interface,
+            9u32 => Self::Module,
+            10u32 => Self::Property,
+            11u32 => Self::Unit,
+            12u32 => Self::Value,
+            13u32 => Self::Enum,
+            14u32 => Self::Keyword,
+            15u32 => Self::Snippet,
+            16u32 => Self::Color,
+            17u32 => Self::File,
+            18u32 => Self::Reference,
+            19u32 => Self::Folder,
+            20u32 => Self::EnumMember,
+            21u32 => Self::Constant,
+            22u32 => Self::Struct,
+            23u32 => Self::Event,
+            24u32 => Self::Operator,
+            25u32 => Self::TypeParameter,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Completion item tags are extra annotations that tweak the rendering of a completion
+/// item.
+///
+/// @since 3.15.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum CompletionItemTag {
+    /// Render a completion as obsolete, usually using a strike-out.
+    Deprecated,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<CompletionItemTag> for u32 {
+    fn from(e: CompletionItemTag) -> Self {
+        match e {
+            CompletionItemTag::Deprecated => 1u32,
+            CompletionItemTag::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for CompletionItemTag {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Deprecated,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Defines whether the insert text in a completion item should be interpreted as
+/// plain text or a snippet.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum InsertTextFormat {
+    /// The primary text to be inserted is treated as a plain string.
+    PlainText,
+    /// The primary text to be inserted is treated as a snippet.
+    ///
+    /// A snippet can define tab stops and placeholders with `$1`, `$2`
+    /// and `${3:foo}`. `$0` defines the final tab stop, it defaults to
+    /// the end of the snippet. Placeholders with equal identifiers are linked,
+    /// that is typing in one will update others too.
+    ///
+    /// See also: https://microsoft.github.io/language-server-protocol/specifications/specification-current/#snippet_syntax
+    Snippet,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<InsertTextFormat> for u32 {
+    fn from(e: InsertTextFormat) -> Self {
+        match e {
+            InsertTextFormat::PlainText => 1u32,
+            InsertTextFormat::Snippet => 2u32,
+            InsertTextFormat::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for InsertTextFormat {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::PlainText,
+            2u32 => Self::Snippet,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// How whitespace and indentation is handled during completion
+/// item insertion.
+///
+/// @since 3.16.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum InsertTextMode {
+    /// The insertion or replace strings is taken as it is. If the
+    /// value is multi line the lines below the cursor will be
+    /// inserted using the indentation defined in the string value.
+    /// The client will not apply any kind of adjustments to the
+    /// string.
+    AsIs,
+    /// The editor adjusts leading whitespace of new lines so that
+    /// they match the indentation up to the cursor of the line for
+    /// which the item is accepted.
+    ///
+    /// Consider a line like this: <2tabs><cursor><3tabs>foo. Accepting a
+    /// multi line completion item is indented using 2 tabs and all
+    /// following lines inserted will be indented using 2 tabs as well.
+    AdjustIndentation,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<InsertTextMode> for u32 {
+    fn from(e: InsertTextMode) -> Self {
+        match e {
+            InsertTextMode::AsIs => 1u32,
+            InsertTextMode::AdjustIndentation => 2u32,
+            InsertTextMode::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for InsertTextMode {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::AsIs,
+            2u32 => Self::AdjustIndentation,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// A document highlight kind.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum DocumentHighlightKind {
+    /// A textual occurrence.
+    Text,
+    /// Read-access of a symbol, like reading a variable.
+    Read,
+    /// Write-access of a symbol, like writing to a variable.
+    Write,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<DocumentHighlightKind> for u32 {
+    fn from(e: DocumentHighlightKind) -> Self {
+        match e {
+            DocumentHighlightKind::Text => 1u32,
+            DocumentHighlightKind::Read => 2u32,
+            DocumentHighlightKind::Write => 3u32,
+            DocumentHighlightKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for DocumentHighlightKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Text,
+            2u32 => Self::Read,
+            3u32 => Self::Write,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// A set of predefined code action kinds
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum CodeActionKind {
+    /// Empty kind.
+    Empty,
+    /// Base kind for quickfix actions: 'quickfix'
+    QuickFix,
+    /// Base kind for refactoring actions: 'refactor'
+    Refactor,
+    /// Base kind for refactoring extraction actions: 'refactor.extract'
+    ///
+    /// Example extract actions:
+    ///
+    /// - Extract method
+    /// - Extract function
+    /// - Extract variable
+    /// - Extract interface from class
+    /// - ...
+    RefactorExtract,
+    /// Base kind for refactoring inline actions: 'refactor.inline'
+    ///
+    /// Example inline actions:
+    ///
+    /// - Inline function
+    /// - Inline variable
+    /// - Inline constant
+    /// - ...
+    RefactorInline,
+    /// Base kind for refactoring move actions: `refactor.move`
+    ///
+    /// Example move actions:
+    ///
+    /// - Move a function to a new file
+    /// - Move a property between classes
+    /// - Move method to base class
+    /// - ...
+    ///
+    /// @since 3.18.0
+    RefactorMove,
+    /// Base kind for refactoring rewrite actions: 'refactor.rewrite'
+    ///
+    /// Example rewrite actions:
+    ///
+    /// - Convert JavaScript function to class
+    /// - Add or remove parameter
+    /// - Encapsulate field
+    /// - Make method static
+    /// - Move method to base class
+    /// - ...
+    RefactorRewrite,
+    /// Base kind for source actions: `source`
+    ///
+    /// Source code actions apply to the entire file.
+    Source,
+    /// Base kind for an organize imports source action: `source.organizeImports`
+    SourceOrganizeImports,
+    /// Base kind for auto-fix source actions: `source.fixAll`.
+    ///
+    /// Fix all actions automatically fix errors that have a clear fix that do not require user input.
+    /// They should not suppress errors or perform unsafe fixes such as generating new types or classes.
+    ///
+    /// @since 3.15.0
+    SourceFixAll,
+    /// Base kind for all code actions applying to the entire notebook's scope. CodeActionKinds using
+    /// this should always begin with `notebook.`
+    ///
+    /// @since 3.18.0
+    Notebook,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<CodeActionKind> for String {
+    fn from(e: CodeActionKind) -> Self {
+        match e {
+            CodeActionKind::Empty => "".to_string(),
+            CodeActionKind::QuickFix => "quickfix".to_string(),
+            CodeActionKind::Refactor => "refactor".to_string(),
+            CodeActionKind::RefactorExtract => "refactor.extract".to_string(),
+            CodeActionKind::RefactorInline => "refactor.inline".to_string(),
+            CodeActionKind::RefactorMove => "refactor.move".to_string(),
+            CodeActionKind::RefactorRewrite => "refactor.rewrite".to_string(),
+            CodeActionKind::Source => "source".to_string(),
+            CodeActionKind::SourceOrganizeImports => "source.organizeImports".to_string(),
+            CodeActionKind::SourceFixAll => "source.fixAll".to_string(),
+            CodeActionKind::Notebook => "notebook".to_string(),
+            CodeActionKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for CodeActionKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "" => Self::Empty,
+            "quickfix" => Self::QuickFix,
+            "refactor" => Self::Refactor,
+            "refactor.extract" => Self::RefactorExtract,
+            "refactor.inline" => Self::RefactorInline,
+            "refactor.move" => Self::RefactorMove,
+            "refactor.rewrite" => Self::RefactorRewrite,
+            "source" => Self::Source,
+            "source.organizeImports" => Self::SourceOrganizeImports,
+            "source.fixAll" => Self::SourceFixAll,
+            "notebook" => Self::Notebook,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl CodeActionKind {
+    /// Create a custom `CodeActionKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for CodeActionKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "" => Self::Empty,
+            "quickfix" => Self::QuickFix,
+            "refactor" => Self::Refactor,
+            "refactor.extract" => Self::RefactorExtract,
+            "refactor.inline" => Self::RefactorInline,
+            "refactor.move" => Self::RefactorMove,
+            "refactor.rewrite" => Self::RefactorRewrite,
+            "source" => Self::Source,
+            "source.organizeImports" => Self::SourceOrganizeImports,
+            "source.fixAll" => Self::SourceFixAll,
+            "notebook" => Self::Notebook,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for CodeActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl CodeActionKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::QuickFix => "quickfix",
+            Self::Refactor => "refactor",
+            Self::RefactorExtract => "refactor.extract",
+            Self::RefactorInline => "refactor.inline",
+            Self::RefactorMove => "refactor.move",
+            Self::RefactorRewrite => "refactor.rewrite",
+            Self::Source => "source",
+            Self::SourceOrganizeImports => "source.organizeImports",
+            Self::SourceFixAll => "source.fixAll",
+            Self::Notebook => "notebook",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// Code action tags are extra annotations that tweak the behavior of a code action.
+///
+/// @since 3.18.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum CodeActionTag {
+    /// Marks the code action as LLM-generated.
+    LLMGenerated,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<CodeActionTag> for u32 {
+    fn from(e: CodeActionTag) -> Self {
+        match e {
+            CodeActionTag::LLMGenerated => 1u32,
+            CodeActionTag::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for CodeActionTag {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::LLMGenerated,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum TraceValue {
+    /// Turn tracing off.
+    Off,
+    /// Trace messages only.
+    Messages,
+    /// Verbose message tracing.
+    Verbose,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<TraceValue> for String {
+    fn from(e: TraceValue) -> Self {
+        match e {
+            TraceValue::Off => "off".to_string(),
+            TraceValue::Messages => "messages".to_string(),
+            TraceValue::Verbose => "verbose".to_string(),
+            TraceValue::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for TraceValue {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "off" => Self::Off,
+            "messages" => Self::Messages,
+            "verbose" => Self::Verbose,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl TraceValue {
+    /// Create a custom `TraceValue` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for TraceValue {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "off" => Self::Off,
+            "messages" => Self::Messages,
+            "verbose" => Self::Verbose,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for TraceValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl TraceValue {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Off => "off",
+            Self::Messages => "messages",
+            Self::Verbose => "verbose",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// Describes the content type that a client supports in various
+/// result literals like `Hover`, `ParameterInfo` or `CompletionItem`.
+///
+/// Please note that `MarkupKinds` must not start with a `$`. This kinds
+/// are reserved for internal usage.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum MarkupKind {
+    /// Plain text is supported as a content format
+    PlainText,
+    /// Markdown is supported as a content format
+    Markdown,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<MarkupKind> for String {
+    fn from(e: MarkupKind) -> Self {
+        match e {
+            MarkupKind::PlainText => "plaintext".to_string(),
+            MarkupKind::Markdown => "markdown".to_string(),
+            MarkupKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for MarkupKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "plaintext" => Self::PlainText,
+            "markdown" => Self::Markdown,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl MarkupKind {
+    /// Create a custom `MarkupKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for MarkupKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "plaintext" => Self::PlainText,
+            "markdown" => Self::Markdown,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for MarkupKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl MarkupKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::PlainText => "plaintext",
+            Self::Markdown => "markdown",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// Predefined Language kinds
+/// @since 3.18.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum LanguageKind {
+    ABAP,
+    WindowsBat,
+    BibTeX,
+    Clojure,
+    Coffeescript,
+    C,
+    CPP,
+    CSharp,
+    CSS,
+    /// @since 3.18.0
+    D,
+    /// @since 3.18.0
+    Delphi,
+    Diff,
+    Dart,
+    Dockerfile,
+    Elixir,
+    Erlang,
+    FSharp,
+    GitCommit,
+    GitRebase,
+    Go,
+    Groovy,
+    Handlebars,
+    Haskell,
+    HTML,
+    Ini,
+    Java,
+    JavaScript,
+    JavaScriptReact,
+    JSON,
+    LaTeX,
+    Less,
+    Lua,
+    Makefile,
+    Markdown,
+    ObjectiveC,
+    ObjectiveCPP,
+    /// @since 3.18.0
+    Pascal,
+    Perl,
+    Perl6,
+    PHP,
+    Plaintext,
+    Powershell,
+    Pug,
+    Python,
+    R,
+    Razor,
+    Ruby,
+    Rust,
+    SCSS,
+    SASS,
+    Scala,
+    ShaderLab,
+    ShellScript,
+    SQL,
+    Swift,
+    TypeScript,
+    TypeScriptReact,
+    TeX,
+    VisualBasic,
+    XML,
+    XSL,
+    YAML,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<LanguageKind> for String {
+    fn from(e: LanguageKind) -> Self {
+        match e {
+            LanguageKind::ABAP => "abap".to_string(),
+            LanguageKind::WindowsBat => "bat".to_string(),
+            LanguageKind::BibTeX => "bibtex".to_string(),
+            LanguageKind::Clojure => "clojure".to_string(),
+            LanguageKind::Coffeescript => "coffeescript".to_string(),
+            LanguageKind::C => "c".to_string(),
+            LanguageKind::CPP => "cpp".to_string(),
+            LanguageKind::CSharp => "csharp".to_string(),
+            LanguageKind::CSS => "css".to_string(),
+            LanguageKind::D => "d".to_string(),
+            LanguageKind::Delphi => "pascal".to_string(),
+            LanguageKind::Diff => "diff".to_string(),
+            LanguageKind::Dart => "dart".to_string(),
+            LanguageKind::Dockerfile => "dockerfile".to_string(),
+            LanguageKind::Elixir => "elixir".to_string(),
+            LanguageKind::Erlang => "erlang".to_string(),
+            LanguageKind::FSharp => "fsharp".to_string(),
+            LanguageKind::GitCommit => "git-commit".to_string(),
+            LanguageKind::GitRebase => "git-rebase".to_string(),
+            LanguageKind::Go => "go".to_string(),
+            LanguageKind::Groovy => "groovy".to_string(),
+            LanguageKind::Handlebars => "handlebars".to_string(),
+            LanguageKind::Haskell => "haskell".to_string(),
+            LanguageKind::HTML => "html".to_string(),
+            LanguageKind::Ini => "ini".to_string(),
+            LanguageKind::Java => "java".to_string(),
+            LanguageKind::JavaScript => "javascript".to_string(),
+            LanguageKind::JavaScriptReact => "javascriptreact".to_string(),
+            LanguageKind::JSON => "json".to_string(),
+            LanguageKind::LaTeX => "latex".to_string(),
+            LanguageKind::Less => "less".to_string(),
+            LanguageKind::Lua => "lua".to_string(),
+            LanguageKind::Makefile => "makefile".to_string(),
+            LanguageKind::Markdown => "markdown".to_string(),
+            LanguageKind::ObjectiveC => "objective-c".to_string(),
+            LanguageKind::ObjectiveCPP => "objective-cpp".to_string(),
+            LanguageKind::Pascal => "pascal".to_string(),
+            LanguageKind::Perl => "perl".to_string(),
+            LanguageKind::Perl6 => "perl6".to_string(),
+            LanguageKind::PHP => "php".to_string(),
+            LanguageKind::Plaintext => "plaintext".to_string(),
+            LanguageKind::Powershell => "powershell".to_string(),
+            LanguageKind::Pug => "jade".to_string(),
+            LanguageKind::Python => "python".to_string(),
+            LanguageKind::R => "r".to_string(),
+            LanguageKind::Razor => "razor".to_string(),
+            LanguageKind::Ruby => "ruby".to_string(),
+            LanguageKind::Rust => "rust".to_string(),
+            LanguageKind::SCSS => "scss".to_string(),
+            LanguageKind::SASS => "sass".to_string(),
+            LanguageKind::Scala => "scala".to_string(),
+            LanguageKind::ShaderLab => "shaderlab".to_string(),
+            LanguageKind::ShellScript => "shellscript".to_string(),
+            LanguageKind::SQL => "sql".to_string(),
+            LanguageKind::Swift => "swift".to_string(),
+            LanguageKind::TypeScript => "typescript".to_string(),
+            LanguageKind::TypeScriptReact => "typescriptreact".to_string(),
+            LanguageKind::TeX => "tex".to_string(),
+            LanguageKind::VisualBasic => "vb".to_string(),
+            LanguageKind::XML => "xml".to_string(),
+            LanguageKind::XSL => "xsl".to_string(),
+            LanguageKind::YAML => "yaml".to_string(),
+            LanguageKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for LanguageKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "abap" => Self::ABAP,
+            "bat" => Self::WindowsBat,
+            "bibtex" => Self::BibTeX,
+            "clojure" => Self::Clojure,
+            "coffeescript" => Self::Coffeescript,
+            "c" => Self::C,
+            "cpp" => Self::CPP,
+            "csharp" => Self::CSharp,
+            "css" => Self::CSS,
+            "d" => Self::D,
+            "pascal" => Self::Delphi,
+            "diff" => Self::Diff,
+            "dart" => Self::Dart,
+            "dockerfile" => Self::Dockerfile,
+            "elixir" => Self::Elixir,
+            "erlang" => Self::Erlang,
+            "fsharp" => Self::FSharp,
+            "git-commit" => Self::GitCommit,
+            "git-rebase" => Self::GitRebase,
+            "go" => Self::Go,
+            "groovy" => Self::Groovy,
+            "handlebars" => Self::Handlebars,
+            "haskell" => Self::Haskell,
+            "html" => Self::HTML,
+            "ini" => Self::Ini,
+            "java" => Self::Java,
+            "javascript" => Self::JavaScript,
+            "javascriptreact" => Self::JavaScriptReact,
+            "json" => Self::JSON,
+            "latex" => Self::LaTeX,
+            "less" => Self::Less,
+            "lua" => Self::Lua,
+            "makefile" => Self::Makefile,
+            "markdown" => Self::Markdown,
+            "objective-c" => Self::ObjectiveC,
+            "objective-cpp" => Self::ObjectiveCPP,
+            "pascal" => Self::Pascal,
+            "perl" => Self::Perl,
+            "perl6" => Self::Perl6,
+            "php" => Self::PHP,
+            "plaintext" => Self::Plaintext,
+            "powershell" => Self::Powershell,
+            "jade" => Self::Pug,
+            "python" => Self::Python,
+            "r" => Self::R,
+            "razor" => Self::Razor,
+            "ruby" => Self::Ruby,
+            "rust" => Self::Rust,
+            "scss" => Self::SCSS,
+            "sass" => Self::SASS,
+            "scala" => Self::Scala,
+            "shaderlab" => Self::ShaderLab,
+            "shellscript" => Self::ShellScript,
+            "sql" => Self::SQL,
+            "swift" => Self::Swift,
+            "typescript" => Self::TypeScript,
+            "typescriptreact" => Self::TypeScriptReact,
+            "tex" => Self::TeX,
+            "vb" => Self::VisualBasic,
+            "xml" => Self::XML,
+            "xsl" => Self::XSL,
+            "yaml" => Self::YAML,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl LanguageKind {
+    /// Create a custom `LanguageKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for LanguageKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "abap" => Self::ABAP,
+            "bat" => Self::WindowsBat,
+            "bibtex" => Self::BibTeX,
+            "clojure" => Self::Clojure,
+            "coffeescript" => Self::Coffeescript,
+            "c" => Self::C,
+            "cpp" => Self::CPP,
+            "csharp" => Self::CSharp,
+            "css" => Self::CSS,
+            "d" => Self::D,
+            "pascal" => Self::Delphi,
+            "diff" => Self::Diff,
+            "dart" => Self::Dart,
+            "dockerfile" => Self::Dockerfile,
+            "elixir" => Self::Elixir,
+            "erlang" => Self::Erlang,
+            "fsharp" => Self::FSharp,
+            "git-commit" => Self::GitCommit,
+            "git-rebase" => Self::GitRebase,
+            "go" => Self::Go,
+            "groovy" => Self::Groovy,
+            "handlebars" => Self::Handlebars,
+            "haskell" => Self::Haskell,
+            "html" => Self::HTML,
+            "ini" => Self::Ini,
+            "java" => Self::Java,
+            "javascript" => Self::JavaScript,
+            "javascriptreact" => Self::JavaScriptReact,
+            "json" => Self::JSON,
+            "latex" => Self::LaTeX,
+            "less" => Self::Less,
+            "lua" => Self::Lua,
+            "makefile" => Self::Makefile,
+            "markdown" => Self::Markdown,
+            "objective-c" => Self::ObjectiveC,
+            "objective-cpp" => Self::ObjectiveCPP,
+            "pascal" => Self::Pascal,
+            "perl" => Self::Perl,
+            "perl6" => Self::Perl6,
+            "php" => Self::PHP,
+            "plaintext" => Self::Plaintext,
+            "powershell" => Self::Powershell,
+            "jade" => Self::Pug,
+            "python" => Self::Python,
+            "r" => Self::R,
+            "razor" => Self::Razor,
+            "ruby" => Self::Ruby,
+            "rust" => Self::Rust,
+            "scss" => Self::SCSS,
+            "sass" => Self::SASS,
+            "scala" => Self::Scala,
+            "shaderlab" => Self::ShaderLab,
+            "shellscript" => Self::ShellScript,
+            "sql" => Self::SQL,
+            "swift" => Self::Swift,
+            "typescript" => Self::TypeScript,
+            "typescriptreact" => Self::TypeScriptReact,
+            "tex" => Self::TeX,
+            "vb" => Self::VisualBasic,
+            "xml" => Self::XML,
+            "xsl" => Self::XSL,
+            "yaml" => Self::YAML,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for LanguageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl LanguageKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::ABAP => "abap",
+            Self::WindowsBat => "bat",
+            Self::BibTeX => "bibtex",
+            Self::Clojure => "clojure",
+            Self::Coffeescript => "coffeescript",
+            Self::C => "c",
+            Self::CPP => "cpp",
+            Self::CSharp => "csharp",
+            Self::CSS => "css",
+            Self::D => "d",
+            Self::Delphi => "pascal",
+            Self::Diff => "diff",
+            Self::Dart => "dart",
+            Self::Dockerfile => "dockerfile",
+            Self::Elixir => "elixir",
+            Self::Erlang => "erlang",
+            Self::FSharp => "fsharp",
+            Self::GitCommit => "git-commit",
+            Self::GitRebase => "git-rebase",
+            Self::Go => "go",
+            Self::Groovy => "groovy",
+            Self::Handlebars => "handlebars",
+            Self::Haskell => "haskell",
+            Self::HTML => "html",
+            Self::Ini => "ini",
+            Self::Java => "java",
+            Self::JavaScript => "javascript",
+            Self::JavaScriptReact => "javascriptreact",
+            Self::JSON => "json",
+            Self::LaTeX => "latex",
+            Self::Less => "less",
+            Self::Lua => "lua",
+            Self::Makefile => "makefile",
+            Self::Markdown => "markdown",
+            Self::ObjectiveC => "objective-c",
+            Self::ObjectiveCPP => "objective-cpp",
+            Self::Pascal => "pascal",
+            Self::Perl => "perl",
+            Self::Perl6 => "perl6",
+            Self::PHP => "php",
+            Self::Plaintext => "plaintext",
+            Self::Powershell => "powershell",
+            Self::Pug => "jade",
+            Self::Python => "python",
+            Self::R => "r",
+            Self::Razor => "razor",
+            Self::Ruby => "ruby",
+            Self::Rust => "rust",
+            Self::SCSS => "scss",
+            Self::SASS => "sass",
+            Self::Scala => "scala",
+            Self::ShaderLab => "shaderlab",
+            Self::ShellScript => "shellscript",
+            Self::SQL => "sql",
+            Self::Swift => "swift",
+            Self::TypeScript => "typescript",
+            Self::TypeScriptReact => "typescriptreact",
+            Self::TeX => "tex",
+            Self::VisualBasic => "vb",
+            Self::XML => "xml",
+            Self::XSL => "xsl",
+            Self::YAML => "yaml",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// Describes how an [inline completion provider][InlineCompletionItemProvider] was triggered.
+///
+/// @since 3.18.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum InlineCompletionTriggerKind {
+    /// Completion was triggered explicitly by a user gesture.
+    Invoked,
+    /// Completion was triggered automatically while editing.
+    Automatic,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<InlineCompletionTriggerKind> for u32 {
+    fn from(e: InlineCompletionTriggerKind) -> Self {
+        match e {
+            InlineCompletionTriggerKind::Invoked => 1u32,
+            InlineCompletionTriggerKind::Automatic => 2u32,
+            InlineCompletionTriggerKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for InlineCompletionTriggerKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Invoked,
+            2u32 => Self::Automatic,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// A set of predefined position encoding kinds.
+///
+/// @since 3.17.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(into = "String", from = "String")]
+pub enum PositionEncodingKind {
+    /// Character offsets count UTF-8 code units (e.g. bytes).
+    UTF8,
+    /// Character offsets count UTF-16 code units.
+    ///
+    /// This is the default and must always be supported
+    /// by servers
+    #[default]
+    UTF16,
+    /// Character offsets count UTF-32 code units.
+    ///
+    /// Implementation note: these are the same as Unicode codepoints,
+    /// so this `PositionEncodingKind` may also be used for an
+    /// encoding-agnostic representation of character offsets.
+    UTF32,
+}
+impl From<PositionEncodingKind> for String {
+    fn from(e: PositionEncodingKind) -> Self {
+        e.as_str().to_owned()
+    }
+}
+impl From<String> for PositionEncodingKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "utf-8" => Self::UTF8,
+            "utf-16" => Self::UTF16,
+            "utf-32" => Self::UTF32,
+            _ => todo!(),
+        }
+    }
+}
+
+impl From<&'static str> for PositionEncodingKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "utf-8" => Self::UTF8,
+            "utf-16" => Self::UTF16,
+            "utf-32" => Self::UTF32,
+            _ => todo!(),
+        }
+    }
+}
+impl fmt::Display for PositionEncodingKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = self.as_str();
+        write!(f, "{kind}")
+    }
+}
+impl PositionEncodingKind {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::UTF8 => "utf-8",
+            Self::UTF16 => "utf-16",
+            Self::UTF32 => "utf-32",
+        }
+    }
+}
+
+/// The file event type
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum FileChangeType {
+    /// The file got created.
+    Created,
+    /// The file got changed.
+    Changed,
+    /// The file got deleted.
+    Deleted,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<FileChangeType> for u32 {
+    fn from(e: FileChangeType) -> Self {
+        match e {
+            FileChangeType::Created => 1u32,
+            FileChangeType::Changed => 2u32,
+            FileChangeType::Deleted => 3u32,
+            FileChangeType::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for FileChangeType {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Created,
+            2u32 => Self::Changed,
+            3u32 => Self::Deleted,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum WatchKind {
+    /// Interested in create events.
+    Create,
+    /// Interested in change events
+    Change,
+    /// Interested in delete events
+    Delete,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<WatchKind> for u32 {
+    fn from(e: WatchKind) -> Self {
+        match e {
+            WatchKind::Create => 1u32,
+            WatchKind::Change => 2u32,
+            WatchKind::Delete => 4u32,
+            WatchKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for WatchKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Create,
+            2u32 => Self::Change,
+            4u32 => Self::Delete,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// The diagnostic's severity.
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy, PartialOrd, Ord)]
+#[serde(into = "u32", from = "u32")]
+pub enum DiagnosticSeverity {
+    /// Reports an error.
+    Error,
+    /// Reports a warning.
+    Warning,
+    /// Reports an information.
+    Information,
+    /// Reports a hint.
+    Hint,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<DiagnosticSeverity> for u32 {
+    fn from(e: DiagnosticSeverity) -> Self {
+        match e {
+            DiagnosticSeverity::Error => 1u32,
+            DiagnosticSeverity::Warning => 2u32,
+            DiagnosticSeverity::Information => 3u32,
+            DiagnosticSeverity::Hint => 4u32,
+            DiagnosticSeverity::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for DiagnosticSeverity {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Error,
+            2u32 => Self::Warning,
+            3u32 => Self::Information,
+            4u32 => Self::Hint,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// The diagnostic tags.
+///
+/// @since 3.15.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum DiagnosticTag {
+    /// Unused or unnecessary code.
+    ///
+    /// Clients are allowed to render diagnostics with this tag faded out instead of having
+    /// an error squiggle.
+    Unnecessary,
+    /// Deprecated or obsolete code.
+    ///
+    /// Clients are allowed to rendered diagnostics with this tag strike through.
+    Deprecated,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<DiagnosticTag> for u32 {
+    fn from(e: DiagnosticTag) -> Self {
+        match e {
+            DiagnosticTag::Unnecessary => 1u32,
+            DiagnosticTag::Deprecated => 2u32,
+            DiagnosticTag::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for DiagnosticTag {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Unnecessary,
+            2u32 => Self::Deprecated,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// How a completion was triggered
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum CompletionTriggerKind {
+    /// Completion was triggered by typing an identifier (24x7 code
+    /// complete), manual invocation (e.g Ctrl+Space) or via API.
+    Invoked,
+    /// Completion was triggered by a trigger character specified by
+    /// the `triggerCharacters` properties of the `CompletionRegistrationOptions`.
+    TriggerCharacter,
+    /// Completion was re-triggered as current completion list is incomplete
+    TriggerForIncompleteCompletions,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<CompletionTriggerKind> for u32 {
+    fn from(e: CompletionTriggerKind) -> Self {
+        match e {
+            CompletionTriggerKind::Invoked => 1u32,
+            CompletionTriggerKind::TriggerCharacter => 2u32,
+            CompletionTriggerKind::TriggerForIncompleteCompletions => 3u32,
+            CompletionTriggerKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for CompletionTriggerKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Invoked,
+            2u32 => Self::TriggerCharacter,
+            3u32 => Self::TriggerForIncompleteCompletions,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// Defines how values from a set of defaults and an individual item will be
+/// merged.
+///
+/// @since 3.18.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum ApplyKind {
+    /// The value from the individual item (if provided and not `null`) will be
+    /// used instead of the default.
+    Replace,
+    /// The value from the item will be merged with the default.
+    ///
+    /// The specific rules for mergeing values are defined against each field
+    /// that supports merging.
+    Merge,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<ApplyKind> for u32 {
+    fn from(e: ApplyKind) -> Self {
+        match e {
+            ApplyKind::Replace => 1u32,
+            ApplyKind::Merge => 2u32,
+            ApplyKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for ApplyKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Replace,
+            2u32 => Self::Merge,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// How a signature help was triggered.
+///
+/// @since 3.15.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum SignatureHelpTriggerKind {
+    /// Signature help was invoked manually by the user or by a command.
+    Invoked,
+    /// Signature help was triggered by a trigger character.
+    TriggerCharacter,
+    /// Signature help was triggered by the cursor moving or by the document content changing.
+    ContentChange,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<SignatureHelpTriggerKind> for u32 {
+    fn from(e: SignatureHelpTriggerKind) -> Self {
+        match e {
+            SignatureHelpTriggerKind::Invoked => 1u32,
+            SignatureHelpTriggerKind::TriggerCharacter => 2u32,
+            SignatureHelpTriggerKind::ContentChange => 3u32,
+            SignatureHelpTriggerKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for SignatureHelpTriggerKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Invoked,
+            2u32 => Self::TriggerCharacter,
+            3u32 => Self::ContentChange,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// The reason why code actions were requested.
+///
+/// @since 3.17.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum CodeActionTriggerKind {
+    /// Code actions were explicitly requested by the user or by an extension.
+    Invoked,
+    /// Code actions were requested automatically.
+    ///
+    /// This typically happens when current selection in a file changes, but can
+    /// also be triggered when file content changes.
+    Automatic,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<CodeActionTriggerKind> for u32 {
+    fn from(e: CodeActionTriggerKind) -> Self {
+        match e {
+            CodeActionTriggerKind::Invoked => 1u32,
+            CodeActionTriggerKind::Automatic => 2u32,
+            CodeActionTriggerKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for CodeActionTriggerKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Invoked,
+            2u32 => Self::Automatic,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+/// A pattern kind describing if a glob pattern matches a file a folder or
+/// both.
+///
+/// @since 3.16.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum FileOperationPatternKind {
+    /// The pattern matches a file only.
+    File,
+    /// The pattern matches a folder only.
+    Folder,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<FileOperationPatternKind> for String {
+    fn from(e: FileOperationPatternKind) -> Self {
+        match e {
+            FileOperationPatternKind::File => "file".to_string(),
+            FileOperationPatternKind::Folder => "folder".to_string(),
+            FileOperationPatternKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for FileOperationPatternKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "file" => Self::File,
+            "folder" => Self::Folder,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl FileOperationPatternKind {
+    /// Create a custom `FileOperationPatternKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for FileOperationPatternKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "file" => Self::File,
+            "folder" => Self::Folder,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for FileOperationPatternKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl FileOperationPatternKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+/// A notebook cell kind.
+///
+/// @since 3.17.0
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum NotebookCellKind {
+    /// A markup-cell is formatted source that is used for display.
+    Markup,
+    /// A code-cell is source code.
+    Code,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<NotebookCellKind> for u32 {
+    fn from(e: NotebookCellKind) -> Self {
+        match e {
+            NotebookCellKind::Markup => 1u32,
+            NotebookCellKind::Code => 2u32,
+            NotebookCellKind::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for NotebookCellKind {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Markup,
+            2u32 => Self::Code,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum ResourceOperationKind {
+    /// Supports creating new files and folders.
+    Create,
+    /// Supports renaming existing files and folders.
+    Rename,
+    /// Supports deleting existing files and folders.
+    Delete,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<ResourceOperationKind> for String {
+    fn from(e: ResourceOperationKind) -> Self {
+        match e {
+            ResourceOperationKind::Create => "create".to_string(),
+            ResourceOperationKind::Rename => "rename".to_string(),
+            ResourceOperationKind::Delete => "delete".to_string(),
+            ResourceOperationKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for ResourceOperationKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "create" => Self::Create,
+            "rename" => Self::Rename,
+            "delete" => Self::Delete,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl ResourceOperationKind {
+    /// Create a custom `ResourceOperationKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for ResourceOperationKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "create" => Self::Create,
+            "rename" => Self::Rename,
+            "delete" => Self::Delete,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for ResourceOperationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl ResourceOperationKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Create => "create",
+            Self::Rename => "rename",
+            Self::Delete => "delete",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum FailureHandlingKind {
+    /// Applying the workspace change is simply aborted if one of the changes provided
+    /// fails. All operations executed before the failing operation stay executed.
+    Abort,
+    /// All operations are executed transactional. That means they either all
+    /// succeed or no changes at all are applied to the workspace.
+    Transactional,
+    /// If the workspace edit contains only textual file changes they are executed transactional.
+    /// If resource changes (create, rename or delete file) are part of the change the failure
+    /// handling strategy is abort.
+    TextOnlyTransactional,
+    /// The client tries to undo the operations already executed. But there is no
+    /// guarantee that this is succeeding.
+    Undo,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<FailureHandlingKind> for String {
+    fn from(e: FailureHandlingKind) -> Self {
+        match e {
+            FailureHandlingKind::Abort => "abort".to_string(),
+            FailureHandlingKind::Transactional => "transactional".to_string(),
+            FailureHandlingKind::TextOnlyTransactional => "textOnlyTransactional".to_string(),
+            FailureHandlingKind::Undo => "undo".to_string(),
+            FailureHandlingKind::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for FailureHandlingKind {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "abort" => Self::Abort,
+            "transactional" => Self::Transactional,
+            "textOnlyTransactional" => Self::TextOnlyTransactional,
+            "undo" => Self::Undo,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl FailureHandlingKind {
+    /// Create a custom `FailureHandlingKind` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for FailureHandlingKind {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "abort" => Self::Abort,
+            "transactional" => Self::Transactional,
+            "textOnlyTransactional" => Self::TextOnlyTransactional,
+            "undo" => Self::Undo,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for FailureHandlingKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl FailureHandlingKind {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Abort => "abort",
+            Self::Transactional => "transactional",
+            Self::TextOnlyTransactional => "textOnlyTransactional",
+            Self::Undo => "undo",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(into = "u32", from = "u32")]
+pub enum PrepareSupportDefaultBehavior {
+    /// The client's default behavior is to select the identifier
+    /// according the to language's syntax rule.
+    Identifier,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(u32),
+}
+impl From<PrepareSupportDefaultBehavior> for u32 {
+    fn from(e: PrepareSupportDefaultBehavior) -> Self {
+        match e {
+            PrepareSupportDefaultBehavior::Identifier => 1u32,
+            PrepareSupportDefaultBehavior::Custom(any) => any,
+        }
+    }
+}
+impl From<u32> for PrepareSupportDefaultBehavior {
+    fn from(v: u32) -> Self {
+        match v {
+            1u32 => Self::Identifier,
+            _ => Self::Custom(v),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub enum TokenFormat {
+    Relative,
+    /// A custom value.
+    #[serde(untagged)]
+    Custom(Cow<'static, str>),
+}
+impl From<TokenFormat> for String {
+    fn from(e: TokenFormat) -> Self {
+        match e {
+            TokenFormat::Relative => "relative".to_string(),
+            TokenFormat::Custom(any) => any.into_owned(),
+        }
+    }
+}
+impl From<String> for TokenFormat {
+    fn from(v: String) -> Self {
+        match v.as_str() {
+            "relative" => Self::Relative,
+            _ => Self::Custom(Cow::Owned(v)),
+        }
+    }
+}
+impl TokenFormat {
+    /// Create a custom `TokenFormat` from a string literal.
+    #[must_use]
+    pub const fn new(s: &'static str) -> Self {
+        Self::Custom(Cow::Borrowed(s))
+    }
+}
+impl From<&'static str> for TokenFormat {
+    fn from(s: &'static str) -> Self {
+        match s {
+            "relative" => Self::Relative,
+            _ => Self::Custom(Cow::Borrowed(s)),
+        }
+    }
+}
+impl fmt::Display for TokenFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self.clone().into();
+        write!(f, "{s}")
+    }
+}
+impl TokenFormat {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Relative => "relative",
+            Self::Custom(any) => any,
+        }
+    }
+}
+
+impl std::ops::BitOr for WatchKind {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        (Into::<u32>::into(self) | Into::<u32>::into(rhs)).into()
+    }
+}
+impl std::ops::BitOrAssign for WatchKind {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = (Into::<u32>::into(*self) | Into::<u32>::into(rhs)).into();
+    }
+}
+impl std::ops::BitAnd for WatchKind {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        (Into::<u32>::into(self) & Into::<u32>::into(rhs)).into()
+    }
+}
+impl std::ops::BitAndAssign for WatchKind {
+    fn bitand_assign(&mut self, rhs: Self) {
+        *self = (Into::<u32>::into(*self) & Into::<u32>::into(rhs)).into();
+    }
+}
+impl std::ops::BitXor for WatchKind {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self {
+        (Into::<u32>::into(self) ^ Into::<u32>::into(rhs)).into()
+    }
+}
+impl std::ops::BitXorAssign for WatchKind {
+    fn bitxor_assign(&mut self, rhs: Self) {
+        *self = (Into::<u32>::into(*self) ^ Into::<u32>::into(rhs)).into();
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct AnnotatedTextEdit {
+pub struct ImplementationParams {
     #[serde(flatten)]
-    pub text_edit: TextEdit,
-
-    /// The actual annotation
-    pub annotation_id: ChangeAnnotationIdentifier,
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl ImplementationParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
 }
 
-/// Describes textual changes on a single text document. The text document is referred to as a
-/// `OptionalVersionedTextDocumentIdentifier` to allow clients to check the text document version before an
-/// edit is applied. A `TextDocumentEdit` describes all changes on a version Si and after they are
-/// applied move the document to version Si+1. So the creator of a `TextDocumentEdit` doesn't need to
-/// sort the array or do any kind of ordering. However the edits must be non overlapping.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// Represents a location inside a resource, such as a line
+/// inside a text file.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct TextDocumentEdit {
-    /// The text document to change.
-    pub text_document: OptionalVersionedTextDocumentIdentifier,
-
-    /// The edits to be applied.
-    ///
-    /// @since 3.16.0 - support for AnnotatedTextEdit. This is guarded by the
-    /// client capability `workspace.workspaceEdit.changeAnnotationSupport`
-    pub edits: Vec<OneOf<TextEdit, AnnotatedTextEdit>>,
+pub struct Location {
+    pub uri: Uri,
+    pub range: Range,
+}
+impl Location {
+    #[must_use]
+    pub const fn new(uri: Uri, range: Range) -> Self {
+        Self { uri, range }
+    }
 }
 
-/// Additional information that describes document changes.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplementationRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub implementation_options: ImplementationOptions,
+}
+impl ImplementationRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        implementation_options: ImplementationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            implementation_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDefinitionParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl TypeDefinitionParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDefinitionRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub type_definition_options: TypeDefinitionOptions,
+}
+impl TypeDefinitionRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        type_definition_options: TypeDefinitionOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            type_definition_options,
+        }
+    }
+}
+
+/// A workspace folder inside a client.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFolder {
+    /// The associated URI for this workspace folder.
+    pub uri: Uri,
+    /// The name of the workspace folder. Used to refer to this
+    /// workspace folder in the user interface.
+    pub name: String,
+}
+impl WorkspaceFolder {
+    #[must_use]
+    pub const fn new(uri: Uri, name: String) -> Self {
+        Self { uri, name }
+    }
+}
+
+/// The parameters of a `workspace/didChangeWorkspaceFolders` notification.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeWorkspaceFoldersParams {
+    /// The actual workspace folder change event.
+    pub event: WorkspaceFoldersChangeEvent,
+}
+impl DidChangeWorkspaceFoldersParams {
+    #[must_use]
+    pub const fn new(event: WorkspaceFoldersChangeEvent) -> Self {
+        Self { event }
+    }
+}
+
+/// The parameters of a configuration request.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigurationParams {
+    pub items: Vec<ConfigurationItem>,
+}
+impl ConfigurationParams {
+    #[must_use]
+    pub const fn new(items: Vec<ConfigurationItem>) -> Self {
+        Self { items }
+    }
+}
+
+/// Parameters for a [`DocumentColorRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentColorParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl DocumentColorParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Represents a color range from a document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorInformation {
+    /// The range in the document where this color appears.
+    pub range: Range,
+    /// The actual color value for this color range.
+    pub color: Color,
+}
+impl ColorInformation {
+    #[must_use]
+    pub const fn new(range: Range, color: Color) -> Self {
+        Self { range, color }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentColorRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_color_options: DocumentColorOptions,
+}
+impl DocumentColorRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_color_options: DocumentColorOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            document_color_options,
+        }
+    }
+}
+
+/// Parameters for a [`ColorPresentationRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorPresentationParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The color to request presentations for.
+    pub color: Color,
+    /// The range where the color would be inserted. Serves as a context.
+    pub range: Range,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl ColorPresentationParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        color: Color,
+        range: Range,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            color,
+            range,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorPresentation {
+    /// The label of this color presentation. It will be shown on the color
+    /// picker header. By default this is also the text that is inserted when selecting
+    /// this color presentation.
+    pub label: String,
+    /// An [edit][TextEdit] which is applied to a document when selecting
+    /// this presentation for the color.  When `falsy` the [label][`ColorPresentation::label`]
+    /// is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_edit: Option<TextEdit>,
+    /// An optional array of additional [text edits][TextEdit] that are applied when
+    /// selecting this color presentation. Edits must not overlap with the main [edit][`ColorPresentation::textEdit`] nor with themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_text_edits: Option<Vec<TextEdit>>,
+}
+impl ColorPresentation {
+    #[must_use]
+    pub const fn new(
+        label: String,
+        text_edit: Option<TextEdit>,
+        additional_text_edits: Option<Vec<TextEdit>>,
+    ) -> Self {
+        Self {
+            label,
+            text_edit,
+            additional_text_edits,
+        }
+    }
+}
+
+/// Parameters for a [`FoldingRangeRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl FoldingRangeParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Represents a folding range. To be valid, start and end line must be bigger than zero and smaller
+/// than the number of lines in the document. Clients are free to ignore invalid ranges.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRange {
+    /// The zero-based start line of the range to fold. The folded area starts after the line's last character.
+    /// To be valid, the end must be zero or larger and smaller than the number of lines in the document.
+    pub start_line: u32,
+    /// The zero-based character offset from where the folded range starts. If not defined, defaults to the length of the start line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_character: Option<u32>,
+    /// The zero-based end line of the range to fold. The folded area ends with the line's last character.
+    /// To be valid, the end must be zero or larger and smaller than the number of lines in the document.
+    pub end_line: u32,
+    /// The zero-based character offset before the folded range ends. If not defined, defaults to the length of the end line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_character: Option<u32>,
+    /// Describes the kind of the folding range such as 'comment' or 'region'. The kind
+    /// is used to categorize folding ranges and used by commands like 'Fold all comments'.
+    /// See [`FoldingRangeKind`] for an enumeration of standardized kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FoldingRangeKind>,
+    /// The text that the client should show when the specified range is
+    /// collapsed. If not defined or not supported by the client, a default
+    /// will be chosen by the client.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapsed_text: Option<String>,
+}
+impl FoldingRange {
+    #[must_use]
+    pub const fn new(
+        start_line: u32,
+        start_character: Option<u32>,
+        end_line: u32,
+        end_character: Option<u32>,
+        kind: Option<FoldingRangeKind>,
+        collapsed_text: Option<String>,
+    ) -> Self {
+        Self {
+            start_line,
+            start_character,
+            end_line,
+            end_character,
+            kind,
+            collapsed_text,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub folding_range_options: FoldingRangeOptions,
+}
+impl FoldingRangeRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        folding_range_options: FoldingRangeOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            folding_range_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarationParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl DeclarationParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarationRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub declaration_options: DeclarationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl DeclarationRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        declaration_options: DeclarationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            declaration_options,
+            text_document_registration_options,
+        }
+    }
+}
+
+/// A parameter literal used in selection range requests.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRangeParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The positions inside the text document.
+    pub positions: Vec<Position>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl SelectionRangeParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        positions: Vec<Position>,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            positions,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A selection range represents a part of a selection hierarchy. A selection range
+/// may have a parent selection range that contains it.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRange {
+    /// The [range][Range] of this selection range.
+    pub range: Range,
+    /// The parent selection range containing this range. Therefore `parent.range` must contain `this.range`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<SelectionRange>>,
+}
+impl SelectionRange {
+    #[must_use]
+    pub const fn new(range: Range, parent: Option<Box<SelectionRange>>) -> Self {
+        Self { range, parent }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRangeRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub selection_range_options: SelectionRangeOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl SelectionRangeRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        selection_range_options: SelectionRangeOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            selection_range_options,
+            text_document_registration_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDoneProgressCreateParams {
+    /// The token to be used to report progress.
+    pub token: ProgressToken,
+}
+impl WorkDoneProgressCreateParams {
+    #[must_use]
+    pub const fn new(token: ProgressToken) -> Self {
+        Self { token }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDoneProgressCancelParams {
+    /// The token to be used to report progress.
+    pub token: ProgressToken,
+}
+impl WorkDoneProgressCancelParams {
+    #[must_use]
+    pub const fn new(token: ProgressToken) -> Self {
+        Self { token }
+    }
+}
+
+/// The parameter of a `textDocument/prepareCallHierarchy` request.
 ///
 /// @since 3.16.0
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct ChangeAnnotation {
-    /// A human-readable string describing the actual change. The string
-    /// is rendered prominent in the user interface.
-    pub label: String,
-
-    /// A flag which indicates that user confirmation is needed
-    /// before applying the change.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub needs_confirmation: Option<bool>,
-
-    /// A human-readable string which is rendered less prominent in
-    /// the user interface.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+pub struct CallHierarchyPrepareParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl CallHierarchyPrepareParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
 }
 
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
+/// Represents programming constructs like functions or constructors in the context
+/// of call hierarchy.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ChangeAnnotationWorkspaceEditClientCapabilities {
-    /// Whether the client groups edits with equal labels into tree nodes,
-    /// for instance all edits labelled with "Changes in Strings" would
-    /// be a tree node.
+pub struct CallHierarchyItem {
+    /// The name of this item.
+    pub name: String,
+    /// The kind of this item.
+    pub kind: SymbolKind,
+    /// Tags for this item.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub groups_on_label: Option<bool>,
+    pub tags: Option<Vec<SymbolTag>>,
+    /// More detail for this item, e.g. the signature of a function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The resource identifier of this item.
+    pub uri: Uri,
+    /// The range enclosing this symbol not including leading/trailing whitespace but everything else, e.g. comments and code.
+    pub range: Range,
+    /// The range that should be selected and revealed when this symbol is being picked, e.g. the name of a function.
+    /// Must be contained by the [`range`][`CallHierarchyItem::range`].
+    pub selection_range: Range,
+    /// A data entry field that is preserved between a call hierarchy prepare and
+    /// incoming calls or outgoing calls requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl CallHierarchyItem {
+    #[must_use]
+    pub const fn new(
+        name: String,
+        kind: SymbolKind,
+        tags: Option<Vec<SymbolTag>>,
+        detail: Option<String>,
+        uri: Uri,
+        range: Range,
+        selection_range: Range,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            name,
+            kind,
+            tags,
+            detail,
+            uri,
+            range,
+            selection_range,
+            data,
+        }
+    }
 }
 
-/// Options to create a file.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// Call hierarchy options used during static or dynamic registration.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateFileOptions {
-    /// Overwrite existing file. Overwrite wins over `ignoreIfExists`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub overwrite: Option<bool>,
-    /// Ignore if exists.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ignore_if_exists: Option<bool>,
+pub struct CallHierarchyRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub call_hierarchy_options: CallHierarchyOptions,
+}
+impl CallHierarchyRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        call_hierarchy_options: CallHierarchyOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            call_hierarchy_options,
+        }
+    }
 }
 
-/// Create file operation
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// The parameter of a `callHierarchy/incomingCalls` request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateFile {
-    /// The resource to create.
-    pub uri: Url,
-    /// Additional options
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<CreateFileOptions>,
-
-    /// An optional annotation identifier describing the operation.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+pub struct CallHierarchyIncomingCallsParams {
+    pub item: CallHierarchyItem,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl CallHierarchyIncomingCallsParams {
+    #[must_use]
+    pub const fn new(
+        item: CallHierarchyItem,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            item,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
 }
 
-/// Rename file options
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// Represents an incoming call, e.g. a caller of a method or constructor.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct RenameFileOptions {
-    /// Overwrite target if existing. Overwrite wins over `ignoreIfExists`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub overwrite: Option<bool>,
-    /// Ignores if target exists.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ignore_if_exists: Option<bool>,
+pub struct CallHierarchyIncomingCall {
+    /// The item that makes the call.
+    pub from: CallHierarchyItem,
+    /// The ranges at which the calls appear. This is relative to the caller
+    /// denoted by [`this.from`][`CallHierarchyIncomingCall::from`].
+    pub from_ranges: Vec<Range>,
+}
+impl CallHierarchyIncomingCall {
+    #[must_use]
+    pub const fn new(from: CallHierarchyItem, from_ranges: Vec<Range>) -> Self {
+        Self { from, from_ranges }
+    }
 }
 
-/// Rename file operation
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// The parameter of a `callHierarchy/outgoingCalls` request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct RenameFile {
-    /// The old (existing) location.
-    pub old_uri: Url,
-    /// The new location.
-    pub new_uri: Url,
-    /// Rename options.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<RenameFileOptions>,
-
-    /// An optional annotation identifier describing the operation.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+pub struct CallHierarchyOutgoingCallsParams {
+    pub item: CallHierarchyItem,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl CallHierarchyOutgoingCallsParams {
+    #[must_use]
+    pub const fn new(
+        item: CallHierarchyItem,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            item,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
 }
 
-/// Delete file options
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// Represents an outgoing call, e.g. calling a getter from a method or a method from a constructor etc.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteFileOptions {
-    /// Delete the content recursively if a folder is denoted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recursive: Option<bool>,
-    /// Ignore the operation if the file doesn't exist.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ignore_if_not_exists: Option<bool>,
-
-    /// An optional annotation identifier describing the operation.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+pub struct CallHierarchyOutgoingCall {
+    /// The item that is called.
+    pub to: CallHierarchyItem,
+    /// The range at which this item is called. This is the range relative to the caller, e.g the item
+    /// passed to [`provideCallHierarchyOutgoingCalls`][`CallHierarchyItemProvider::provideCallHierarchyOutgoingCalls`]
+    /// and not [`this.to`][`CallHierarchyOutgoingCall::to`].
+    pub from_ranges: Vec<Range>,
+}
+impl CallHierarchyOutgoingCall {
+    #[must_use]
+    pub const fn new(to: CallHierarchyItem, from_ranges: Vec<Range>) -> Self {
+        Self { to, from_ranges }
+    }
 }
 
-/// Delete file operation
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteFile {
-    /// The file to delete.
-    pub uri: Url,
-    /// Delete options.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<DeleteFileOptions>,
+pub struct SemanticTokensParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl SemanticTokensParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
 }
 
-/// A workspace edit represents changes to many resources managed in the workspace.
-/// The edit should either provide `changes` or `documentChanges`.
-/// If the client can handle versioned document edits and if `documentChanges` are present,
-/// the latter are preferred over `changes`.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokens {
+    /// An optional result id. If provided and clients support delta updating
+    /// the client will include the result id in the next semantic token request.
+    /// A server can then instead of computing all semantic tokens again simply
+    /// send a delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// The actual tokens.
+    #[serde(
+        deserialize_with = "SemanticToken::deserialize_tokens",
+        serialize_with = "SemanticToken::serialize_tokens"
+    )]
+    pub data: Vec<SemanticToken>,
+}
+impl SemanticTokens {
+    #[must_use]
+    pub const fn new(result_id: Option<String>, data: Vec<SemanticToken>) -> Self {
+        Self { result_id, data }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensPartialResult {
+    #[serde(
+        deserialize_with = "SemanticToken::deserialize_tokens",
+        serialize_with = "SemanticToken::serialize_tokens"
+    )]
+    pub data: Vec<SemanticToken>,
+}
+impl SemanticTokensPartialResult {
+    #[must_use]
+    pub const fn new(data: Vec<SemanticToken>) -> Self {
+        Self { data }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub semantic_tokens_options: SemanticTokensOptions,
+}
+impl SemanticTokensRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        semantic_tokens_options: SemanticTokensOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            semantic_tokens_options,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensDeltaParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The result id of a previous response. The result Id can either point to a full response
+    /// or a delta response depending on what was received last.
+    pub previous_result_id: String,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl SemanticTokensDeltaParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        previous_result_id: String,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            previous_result_id,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// The semantic token edits to transform a previous result into a new result.
+    pub edits: Vec<SemanticTokensEdit>,
+}
+impl SemanticTokensDelta {
+    #[must_use]
+    pub const fn new(result_id: Option<String>, edits: Vec<SemanticTokensEdit>) -> Self {
+        Self { result_id, edits }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensDeltaPartialResult {
+    pub edits: Vec<SemanticTokensEdit>,
+}
+impl SemanticTokensDeltaPartialResult {
+    #[must_use]
+    pub const fn new(edits: Vec<SemanticTokensEdit>) -> Self {
+        Self { edits }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensRangeParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The range the semantic tokens are requested for.
+    pub range: Range,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl SemanticTokensRangeParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            range,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Params to show a resource in the UI.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowDocumentParams {
+    /// The uri to show.
+    pub uri: Uri,
+    /// Indicates to show the resource in an external program.
+    /// To show, for example, `https://code.visualstudio.com/`
+    /// in the default WEB browser set `external` to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
+    /// An optional property to indicate whether the editor
+    /// showing the document should take focus or not.
+    /// Clients might ignore this property if an external
+    /// program is started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub take_focus: Option<bool>,
+    /// An optional selection range if the document is a text
+    /// document. Clients might ignore the property if an
+    /// external program is started or the file is not a text
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Range>,
+}
+impl ShowDocumentParams {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        external: Option<bool>,
+        take_focus: Option<bool>,
+        selection: Option<Range>,
+    ) -> Self {
+        Self {
+            uri,
+            external,
+            take_focus,
+            selection,
+        }
+    }
+}
+
+/// The result of a showDocument request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowDocumentResult {
+    /// A boolean indicating if the show was successful.
+    pub success: bool,
+}
+impl ShowDocumentResult {
+    #[must_use]
+    pub const fn new(success: bool) -> Self {
+        Self { success }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEditingRangeParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl LinkedEditingRangeParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// The result of a linked editing range request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEditingRanges {
+    /// A list of ranges that can be edited together. The ranges must have
+    /// identical length and contain identical text content. The ranges cannot overlap.
+    pub ranges: Vec<Range>,
+    /// An optional word pattern (regular expression) that describes valid contents for
+    /// the given ranges. If no pattern is provided, the client configuration's word
+    /// pattern will be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_pattern: Option<String>,
+}
+impl LinkedEditingRanges {
+    #[must_use]
+    pub const fn new(ranges: Vec<Range>, word_pattern: Option<String>) -> Self {
+        Self {
+            ranges,
+            word_pattern,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEditingRangeRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub linked_editing_range_options: LinkedEditingRangeOptions,
+}
+impl LinkedEditingRangeRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        linked_editing_range_options: LinkedEditingRangeOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            linked_editing_range_options,
+        }
+    }
+}
+
+/// The parameters sent in notifications/requests for user-initiated creation of
+/// files.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFilesParams {
+    /// An array of all files/folders created in this operation.
+    pub files: Vec<FileCreate>,
+}
+impl CreateFilesParams {
+    #[must_use]
+    pub const fn new(files: Vec<FileCreate>) -> Self {
+        Self { files }
+    }
+}
+
+/// A workspace edit represents changes to many resources managed in the workspace. The edit
+/// should either provide `changes` or `documentChanges`. If documentChanges are present
+/// they are preferred over `changes` if the client can handle versioned document edits.
+///
+/// Since version 3.13.0 a workspace edit can contain resource operations as well. If resource
+/// operations are present clients need to execute the operations in the order in which they
+/// are provided. So a workspace edit for example can consist of the following two changes:
+/// (1) a create file a.txt and (2) a text document edit which insert text into file a.txt.
+///
+/// An invalid sequence (e.g. (1) delete file a.txt and (2) insert text into file a.txt) will
+/// cause failure of the operation. How the client recovers from the failure is described by
+/// the client capability: `workspace.workspaceEdit.failureHandling`
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceEdit {
     /// Holds changes to existing resources.
-    #[serde(with = "url_map")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
-    pub changes: Option<HashMap<Url, Vec<TextEdit>>>, //    changes?: { [uri: string]: TextEdit[]; };
-
+    pub changes: Option<HashMap<Uri, Vec<TextEdit>>>,
     /// Depending on the client capability `workspace.workspaceEdit.resourceOperations` document changes
     /// are either an array of `TextDocumentEdit`s to express changes to n different text documents
     /// where each text document edit addresses a specific version of a text document. Or it can contain
@@ -721,242 +5852,4545 @@ pub struct WorkspaceEdit {
     /// If a client neither supports `documentChanges` nor `workspace.workspaceEdit.resourceOperations` then
     /// only plain `TextEdit`s using the `changes` property are supported.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_changes: Option<DocumentChanges>,
-
-    /// A map of change annotations that can be referenced in
-    /// `AnnotatedTextEdit`s or create, rename and delete file / folder
-    /// operations.
+    pub document_changes: Option<Vec<DocumentChange>>,
+    /// A map of change annotations that can be referenced in `AnnotatedTextEdit`s or create, rename and
+    /// delete file / folder operations.
     ///
-    /// Whether clients honor this property depends on the client capability
-    /// `workspace.changeAnnotationSupport`.
+    /// Whether clients honor this property depends on the client capability `workspace.changeAnnotationSupport`.
     ///
     /// @since 3.16.0
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_annotations: Option<HashMap<ChangeAnnotationIdentifier, ChangeAnnotation>>,
 }
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum DocumentChanges {
-    Edits(Vec<TextDocumentEdit>),
-    Operations(Vec<DocumentChangeOperation>),
+impl WorkspaceEdit {
+    #[must_use]
+    pub const fn new(
+        changes: Option<HashMap<Uri, Vec<TextEdit>>>,
+        document_changes: Option<Vec<DocumentChange>>,
+        change_annotations: Option<HashMap<ChangeAnnotationIdentifier, ChangeAnnotation>>,
+    ) -> Self {
+        Self {
+            changes,
+            document_changes,
+            change_annotations,
+        }
+    }
 }
 
-// TODO: Once https://github.com/serde-rs/serde/issues/912 is solved
-// we can remove ResourceOp and switch to the following implementation
-// of DocumentChangeOperation:
-//
-// #[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-// #[serde(tag = "kind", rename_all="lowercase" )]
-// pub enum DocumentChangeOperation {
-//     Create(CreateFile),
-//     Rename(RenameFile),
-//     Delete(DeleteFile),
-//
-//     #[serde(other)]
-//     Edit(TextDocumentEdit),
-// }
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged, rename_all = "lowercase")]
-pub enum DocumentChangeOperation {
-    Op(ResourceOp),
-    Edit(TextDocumentEdit),
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ResourceOp {
-    Create(CreateFile),
-    Rename(RenameFile),
-    Delete(DeleteFile),
-}
-
-pub type DidChangeConfigurationClientCapabilities = DynamicRegistrationClientCapabilities;
-
-#[derive(Debug, Default, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// The options to register for file operations.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct ConfigurationParams {
-    pub items: Vec<ConfigurationItem>,
+pub struct FileOperationRegistrationOptions {
+    /// The actual filters.
+    pub filters: Vec<FileOperationFilter>,
+}
+impl FileOperationRegistrationOptions {
+    #[must_use]
+    pub const fn new(filters: Vec<FileOperationFilter>) -> Self {
+        Self { filters }
+    }
 }
 
-#[derive(Debug, Default, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// The parameters sent in notifications/requests for user-initiated renames of
+/// files.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFilesParams {
+    /// An array of all files/folders renamed in this operation. When a folder is renamed, only
+    /// the folder will be included, and not its children.
+    pub files: Vec<FileRename>,
+}
+impl RenameFilesParams {
+    #[must_use]
+    pub const fn new(files: Vec<FileRename>) -> Self {
+        Self { files }
+    }
+}
+
+/// The parameters sent in notifications/requests for user-initiated deletes of
+/// files.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFilesParams {
+    /// An array of all files/folders deleted in this operation.
+    pub files: Vec<FileDelete>,
+}
+impl DeleteFilesParams {
+    #[must_use]
+    pub const fn new(files: Vec<FileDelete>) -> Self {
+        Self { files }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct MonikerParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl MonikerParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Moniker definition to match LSIF 0.5 moniker definition.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct Moniker {
+    /// The scheme of the moniker. For example tsc or .Net
+    pub scheme: String,
+    /// The identifier of the moniker. The value is opaque in LSIF however
+    /// schema owners are allowed to define the structure if they want.
+    pub identifier: String,
+    /// The scope in which the moniker is unique
+    pub unique: UniquenessLevel,
+    /// The moniker kind if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MonikerKind>,
+}
+impl Moniker {
+    #[must_use]
+    pub const fn new(
+        scheme: String,
+        identifier: String,
+        unique: UniquenessLevel,
+        kind: Option<MonikerKind>,
+    ) -> Self {
+        Self {
+            scheme,
+            identifier,
+            unique,
+            kind,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MonikerRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub moniker_options: MonikerOptions,
+}
+impl MonikerRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        moniker_options: MonikerOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            moniker_options,
+        }
+    }
+}
+
+/// The parameter of a `textDocument/prepareTypeHierarchy` request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchyPrepareParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl TypeHierarchyPrepareParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchyItem {
+    /// The name of this item.
+    pub name: String,
+    /// The kind of this item.
+    pub kind: SymbolKind,
+    /// Tags for this item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<SymbolTag>>,
+    /// More detail for this item, e.g. the signature of a function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The resource identifier of this item.
+    pub uri: Uri,
+    /// The range enclosing this symbol not including leading/trailing whitespace
+    /// but everything else, e.g. comments and code.
+    pub range: Range,
+    /// The range that should be selected and revealed when this symbol is being
+    /// picked, e.g. the name of a function. Must be contained by the
+    /// [`range`][`TypeHierarchyItem::range`].
+    pub selection_range: Range,
+    /// A data entry field that is preserved between a type hierarchy prepare and
+    /// supertypes or subtypes requests. It could also be used to identify the
+    /// type hierarchy in the server, helping improve the performance on
+    /// resolving supertypes and subtypes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl TypeHierarchyItem {
+    #[must_use]
+    pub const fn new(
+        name: String,
+        kind: SymbolKind,
+        tags: Option<Vec<SymbolTag>>,
+        detail: Option<String>,
+        uri: Uri,
+        range: Range,
+        selection_range: Range,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            name,
+            kind,
+            tags,
+            detail,
+            uri,
+            range,
+            selection_range,
+            data,
+        }
+    }
+}
+
+/// Type hierarchy options used during static or dynamic registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchyRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub type_hierarchy_options: TypeHierarchyOptions,
+}
+impl TypeHierarchyRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        type_hierarchy_options: TypeHierarchyOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            type_hierarchy_options,
+        }
+    }
+}
+
+/// The parameter of a `typeHierarchy/supertypes` request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchySupertypesParams {
+    pub item: TypeHierarchyItem,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl TypeHierarchySupertypesParams {
+    #[must_use]
+    pub const fn new(
+        item: TypeHierarchyItem,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            item,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// The parameter of a `typeHierarchy/subtypes` request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchySubtypesParams {
+    pub item: TypeHierarchyItem,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl TypeHierarchySubtypesParams {
+    #[must_use]
+    pub const fn new(
+        item: TypeHierarchyItem,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            item,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A parameter literal used in inline value requests.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The document range for which inline values information will be returned.
+    pub range: Range,
+    /// Additional information about the context in which inline values information was
+    /// requested.
+    pub context: InlineValueContext,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl InlineValueParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        context: InlineValueContext,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            range,
+            context,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Inline value options used during static or dynamic registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub inline_value_options: InlineValueOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl InlineValueRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        inline_value_options: InlineValueOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            inline_value_options,
+            text_document_registration_options,
+        }
+    }
+}
+
+/// A parameter literal used in inlay hint requests.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The document range for which inlay hints should be computed.
+    pub range: Range,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl InlayHintParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            range,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Inlay hint information.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHint {
+    /// The position of this hint.
+    ///
+    /// If multiple hints have the same position, they will be shown in the order
+    /// they appear in the response.
+    pub position: Position,
+    /// The label of this hint. A human readable string or an array of
+    /// InlayHintLabelPart label parts.
+    ///
+    /// *Note* that neither the string nor the label part can be empty.
+    pub label: InlayHintLabel,
+    /// The kind of this hint. Can be omitted in which case the client
+    /// should fall back to a reasonable default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<InlayHintKind>,
+    /// Optional text edits that are performed when accepting this inlay hint.
+    ///
+    /// *Note* that edits are expected to change the document so that the inlay
+    /// hint (or its nearest variant) is now part of the document and the inlay
+    /// hint itself is now obsolete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_edits: Option<Vec<TextEdit>>,
+    /// The tooltip text when you hover over this item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<Tooltip>,
+    /// Render padding before the hint.
+    ///
+    /// Note: Padding should use the editor's background color, not the
+    /// background color of the hint itself. That means padding can be used
+    /// to visually align/separate an inlay hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding_left: Option<bool>,
+    /// Render padding after the hint.
+    ///
+    /// Note: Padding should use the editor's background color, not the
+    /// background color of the hint itself. That means padding can be used
+    /// to visually align/separate an inlay hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding_right: Option<bool>,
+    /// A data entry field that is preserved on an inlay hint between
+    /// a `textDocument/inlayHint` and a `inlayHint/resolve` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl InlayHint {
+    #[must_use]
+    pub const fn new(
+        position: Position,
+        label: InlayHintLabel,
+        kind: Option<InlayHintKind>,
+        text_edits: Option<Vec<TextEdit>>,
+        tooltip: Option<Tooltip>,
+        padding_left: Option<bool>,
+        padding_right: Option<bool>,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            position,
+            label,
+            kind,
+            text_edits,
+            tooltip,
+            padding_left,
+            padding_right,
+            data,
+        }
+    }
+}
+
+/// Inlay hint options used during static or dynamic registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub inlay_hint_options: InlayHintOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl InlayHintRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        inlay_hint_options: InlayHintOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            inlay_hint_options,
+            text_document_registration_options,
+        }
+    }
+}
+
+/// Parameters of the document diagnostic request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentDiagnosticParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The additional identifier  provided during registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<Arc<str>>,
+    /// The result id of a previous response if provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_result_id: Option<String>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+
+/// Cancellation data returned from a diagnostic request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticServerCancellationData {
+    pub retrigger_request: bool,
+}
+impl DiagnosticServerCancellationData {
+    #[must_use]
+    pub const fn new(retrigger_request: bool) -> Self {
+        Self { retrigger_request }
+    }
+}
+
+/// Diagnostic registration options.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub diagnostic_options: DiagnosticOptions,
+}
+impl DiagnosticRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        diagnostic_options: DiagnosticOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_registration_options,
+            diagnostic_options,
+        }
+    }
+}
+
+/// Parameters of the workspace diagnostic request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiagnosticParams {
+    /// The additional identifier provided during registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// The currently known diagnostic reports with their
+    /// previous result ids.
+    pub previous_result_ids: Vec<PreviousResultId>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl WorkspaceDiagnosticParams {
+    #[must_use]
+    pub const fn new(
+        identifier: Option<String>,
+        previous_result_ids: Vec<PreviousResultId>,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            identifier,
+            previous_result_ids,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A workspace diagnostic report.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiagnosticReport {
+    pub items: Vec<WorkspaceDocumentDiagnosticReport>,
+}
+impl WorkspaceDiagnosticReport {
+    #[must_use]
+    pub const fn new(items: Vec<WorkspaceDocumentDiagnosticReport>) -> Self {
+        Self { items }
+    }
+}
+
+/// A partial result for a workspace diagnostic report.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiagnosticReportPartialResult {
+    pub items: Vec<WorkspaceDocumentDiagnosticReport>,
+}
+impl WorkspaceDiagnosticReportPartialResult {
+    #[must_use]
+    pub const fn new(items: Vec<WorkspaceDocumentDiagnosticReport>) -> Self {
+        Self { items }
+    }
+}
+
+/// The params sent in an open notebook document notification.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DidOpenNotebookDocumentParams {
+    /// The notebook document that got opened.
+    pub notebook_document: NotebookDocument,
+    /// The text documents that represent the content
+    /// of a notebook cell.
+    pub cell_text_documents: Vec<TextDocumentItem>,
+}
+impl DidOpenNotebookDocumentParams {
+    #[must_use]
+    pub const fn new(
+        notebook_document: NotebookDocument,
+        cell_text_documents: Vec<TextDocumentItem>,
+    ) -> Self {
+        Self {
+            notebook_document,
+            cell_text_documents,
+        }
+    }
+}
+
+/// Registration options specific to a notebook.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentSyncRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub notebook_document_sync_options: NotebookDocumentSyncOptions,
+}
+impl NotebookDocumentSyncRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        notebook_document_sync_options: NotebookDocumentSyncOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            notebook_document_sync_options,
+        }
+    }
+}
+
+/// The params sent in a change notebook document notification.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeNotebookDocumentParams {
+    /// The notebook document that did change. The version number points
+    /// to the version after all provided changes have been applied. If
+    /// only the text document content of a cell changes the notebook version
+    /// doesn't necessarily have to change.
+    pub notebook_document: VersionedNotebookDocumentIdentifier,
+    /// The actual changes to the notebook document.
+    ///
+    /// The changes describe single state changes to the notebook document.
+    /// So if there are two changes c1 (at array index 0) and c2 (at array
+    /// index 1) for a notebook in state S then c1 moves the notebook from
+    /// S to S' and c2 from S' to S''. So c1 is computed on the state S and
+    /// c2 is computed on the state S'.
+    ///
+    /// To mirror the content of a notebook using change events use the following approach:
+    /// - start with the same initial content
+    /// - apply the 'notebookDocument/didChange' notifications in the order you receive them.
+    /// - apply the `NotebookChangeEvent`s in a single notification in the order
+    ///   you receive them.
+    pub change: NotebookDocumentChangeEvent,
+}
+impl DidChangeNotebookDocumentParams {
+    #[must_use]
+    pub const fn new(
+        notebook_document: VersionedNotebookDocumentIdentifier,
+        change: NotebookDocumentChangeEvent,
+    ) -> Self {
+        Self {
+            notebook_document,
+            change,
+        }
+    }
+}
+
+/// The params sent in a save notebook document notification.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidSaveNotebookDocumentParams {
+    /// The notebook document that got saved.
+    pub notebook_document: NotebookDocumentIdentifier,
+}
+impl DidSaveNotebookDocumentParams {
+    #[must_use]
+    pub const fn new(notebook_document: NotebookDocumentIdentifier) -> Self {
+        Self { notebook_document }
+    }
+}
+
+/// The params sent in a close notebook document notification.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidCloseNotebookDocumentParams {
+    /// The notebook document that got closed.
+    pub notebook_document: NotebookDocumentIdentifier,
+    /// The text documents that represent the content
+    /// of a notebook cell that got closed.
+    pub cell_text_documents: Vec<TextDocumentIdentifier>,
+}
+impl DidCloseNotebookDocumentParams {
+    #[must_use]
+    pub const fn new(
+        notebook_document: NotebookDocumentIdentifier,
+        cell_text_documents: Vec<TextDocumentIdentifier>,
+    ) -> Self {
+        Self {
+            notebook_document,
+            cell_text_documents,
+        }
+    }
+}
+
+/// A parameter literal used in inline completion requests.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionParams {
+    /// Additional information about the context in which inline completions were
+    /// requested.
+    pub context: InlineCompletionContext,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl InlineCompletionParams {
+    #[must_use]
+    pub const fn new(
+        context: InlineCompletionContext,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            context,
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Represents a collection of [inline completion items][InlineCompletionItem] to be presented in the editor.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionList {
+    /// The inline completion items
+    pub items: Vec<InlineCompletionItem>,
+}
+impl InlineCompletionList {
+    #[must_use]
+    pub const fn new(items: Vec<InlineCompletionItem>) -> Self {
+        Self { items }
+    }
+}
+
+/// An inline completion item represents a text snippet that is proposed inline to complete text that is being typed.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionItem {
+    /// The text to replace the range with. Must be set.
+    pub insert_text: InsertText,
+    /// A text that is used to decide if this inline completion should be shown. When `falsy` the [`InlineCompletionItem::insertText`] is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_text: Option<String>,
+    /// The range to replace. Must begin and end on the same line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
+    /// An optional [`Command`] that is executed *after* inserting this completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+}
+impl InlineCompletionItem {
+    #[must_use]
+    pub const fn new(
+        insert_text: InsertText,
+        filter_text: Option<String>,
+        range: Option<Range>,
+        command: Option<Command>,
+    ) -> Self {
+        Self {
+            insert_text,
+            filter_text,
+            range,
+            command,
+        }
+    }
+}
+
+/// Inline completion options used during static or dynamic registration.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub inline_completion_options: InlineCompletionOptions,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl InlineCompletionRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        inline_completion_options: InlineCompletionOptions,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            inline_completion_options,
+            text_document_registration_options,
+        }
+    }
+}
+
+/// Parameters for the `workspace/textDocumentContent` request.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentParams {
+    /// The uri of the text document.
+    pub uri: Uri,
+}
+impl TextDocumentContentParams {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
+
+/// Result of the `workspace/textDocumentContent` request.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentResult {
+    /// The text content of the text document. Please note, that the content of
+    /// any subsequent open notifications for the text document might differ
+    /// from the returned content due to whitespace and line ending
+    /// normalizations done on the client
+    pub text: String,
+}
+impl TextDocumentContentResult {
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self { text }
+    }
+}
+
+/// Text document content provider registration options.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentRegistrationOptions {
+    #[serde(flatten)]
+    pub static_registration_options: StaticRegistrationOptions,
+    #[serde(flatten)]
+    pub text_document_content_options: TextDocumentContentOptions,
+}
+impl TextDocumentContentRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        static_registration_options: StaticRegistrationOptions,
+        text_document_content_options: TextDocumentContentOptions,
+    ) -> Self {
+        Self {
+            static_registration_options,
+            text_document_content_options,
+        }
+    }
+}
+
+/// Parameters for the `workspace/textDocumentContent/refresh` request.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentRefreshParams {
+    /// The uri of the text document to refresh.
+    pub uri: Uri,
+}
+impl TextDocumentContentRefreshParams {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationParams {
+    pub registrations: Vec<Registration>,
+}
+impl RegistrationParams {
+    #[must_use]
+    pub const fn new(registrations: Vec<Registration>) -> Self {
+        Self { registrations }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UnregistrationParams {
+    pub unregisterations: Vec<Unregistration>,
+}
+impl UnregistrationParams {
+    #[must_use]
+    pub const fn new(unregisterations: Vec<Unregistration>) -> Self {
+        Self { unregisterations }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeParams {
+    /// The process Id of the parent process that started
+    /// the server.
+    ///
+    /// Is `null` if the process has not been started by another process.
+    /// If the parent process is not alive then the server should exit.
+    pub process_id: Option<i32>,
+    /// Information about the client
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<ClientInfo>,
+    /// The locale the client is currently showing the user interface
+    /// in. This must not necessarily be the locale of the operating
+    /// system.
+    ///
+    /// Uses IETF language tags as the value's syntax
+    /// (See https://en.wikipedia.org/wiki/IETF_language_tag)
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// The rootPath of the workspace. Is null
+    /// if no folder is open.
+    ///
+    /// @deprecated in favour of rootUri.
+    #[deprecated(note = "in favour of rootUri.")]
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<RootPath>,
+    /// The rootUri of the workspace. Is null if no
+    /// folder is open. If both `rootPath` and `rootUri` are set
+    /// `rootUri` wins.
+    ///
+    /// @deprecated in favour of workspaceFolders.
+    #[deprecated(note = "in favour of workspaceFolders.")]
+    pub root_uri: Option<Uri>,
+    /// The capabilities provided by the client (editor or tool)
+    pub capabilities: ClientCapabilities,
+    /// User provided initialization options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initialization_options: Option<LSPAny>,
+    /// The initial trace setting. If omitted trace is disabled ('off').
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceValue>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub workspace_folders_initialize_params: WorkspaceFoldersInitializeParams,
+}
+impl InitializeParams {
+    #[must_use]
+    pub const fn new(
+        process_id: Option<i32>,
+        client_info: Option<ClientInfo>,
+        locale: Option<String>,
+        root_path: Option<RootPath>,
+        root_uri: Option<Uri>,
+        capabilities: ClientCapabilities,
+        initialization_options: Option<LSPAny>,
+        trace: Option<TraceValue>,
+        work_done_progress_params: WorkDoneProgressParams,
+        workspace_folders_initialize_params: WorkspaceFoldersInitializeParams,
+    ) -> Self {
+        Self {
+            process_id,
+            client_info,
+            locale,
+            root_path,
+            root_uri,
+            capabilities,
+            initialization_options,
+            trace,
+            work_done_progress_params,
+            workspace_folders_initialize_params,
+        }
+    }
+}
+
+/// The result returned from an initialize request.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResult {
+    /// The capabilities the language server provides.
+    pub capabilities: ServerCapabilities,
+    /// Information about the server.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_info: Option<ServerInfo>,
+}
+impl InitializeResult {
+    #[must_use]
+    pub const fn new(capabilities: ServerCapabilities, server_info: Option<ServerInfo>) -> Self {
+        Self {
+            capabilities,
+            server_info,
+        }
+    }
+}
+
+/// The data type of the ResponseError if the
+/// initialize request fails.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeError {
+    /// Indicates whether the client execute the following retry logic:
+    /// (1) show the message provided by the ResponseError to the user
+    /// (2) user selects retry or cancel
+    /// (3) if user selected retry the initialize method is sent again.
+    pub retry: bool,
+}
+impl InitializeError {
+    #[must_use]
+    pub const fn new(retry: bool) -> Self {
+        Self { retry }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializedParams {}
+impl InitializedParams {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {}
+    }
+}
+
+/// The parameters of a change configuration notification.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeConfigurationParams {
+    /// The actual changed settings
+    pub settings: LSPAny,
+}
+impl DidChangeConfigurationParams {
+    #[must_use]
+    pub const fn new(settings: LSPAny) -> Self {
+        Self { settings }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeConfigurationRegistrationOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
+}
+impl DidChangeConfigurationRegistrationOptions {
+    #[must_use]
+    pub const fn new(section: Option<Section>) -> Self {
+        Self { section }
+    }
+}
+
+/// The parameters of a notification message.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowMessageParams {
+    /// The message type. See [`MessageType`]
+    #[serde(rename = "type")]
+    pub kind: MessageType,
+    /// The actual message.
+    pub message: String,
+}
+impl ShowMessageParams {
+    #[must_use]
+    pub const fn new(kind: MessageType, message: String) -> Self {
+        Self { kind, message }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowMessageRequestParams {
+    /// The message type. See [`MessageType`]
+    #[serde(rename = "type")]
+    pub kind: MessageType,
+    /// The actual message.
+    pub message: String,
+    /// The message action items to present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<MessageActionItem>>,
+}
+impl ShowMessageRequestParams {
+    #[must_use]
+    pub const fn new(
+        kind: MessageType,
+        message: String,
+        actions: Option<Vec<MessageActionItem>>,
+    ) -> Self {
+        Self {
+            kind,
+            message,
+            actions,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageActionItem {
+    /// A short title like 'Retry', 'Open Log' etc.
+    pub title: String,
+    /// Additional attributes that the client preserves and
+    /// sends back to the server. This depends on the client
+    /// capability window.messageActionItem.additionalPropertiesSupport.
+    #[serde(flatten)]
+    pub properties: HashMap<String, MessageActionItemProperty>,
+}
+impl MessageActionItem {
+    #[must_use]
+    pub const fn new(
+        title: String,
+        properties: HashMap<String, MessageActionItemProperty>,
+    ) -> Self {
+        Self { title, properties }
+    }
+}
+
+/// The log message parameters.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct LogMessageParams {
+    /// The message type. See [`MessageType`]
+    #[serde(rename = "type")]
+    pub kind: MessageType,
+    /// The actual message.
+    pub message: String,
+}
+impl LogMessageParams {
+    #[must_use]
+    pub const fn new(kind: MessageType, message: String) -> Self {
+        Self { kind, message }
+    }
+}
+
+/// The parameters sent in an open text document notification
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidOpenTextDocumentParams {
+    /// The document that was opened.
+    pub text_document: TextDocumentItem,
+}
+impl DidOpenTextDocumentParams {
+    #[must_use]
+    pub const fn new(text_document: TextDocumentItem) -> Self {
+        Self { text_document }
+    }
+}
+
+/// General text document registration options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentRegistrationOptions {
+    /// A document selector to identify the scope of the registration. If set to null
+    /// the document selector provided on the client side will be used.
+    pub document_selector: Option<DocumentSelector>,
+}
+impl TextDocumentRegistrationOptions {
+    #[must_use]
+    pub const fn new(document_selector: Option<DocumentSelector>) -> Self {
+        Self { document_selector }
+    }
+}
+
+/// The change text document notification's parameters.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeTextDocumentParams {
+    /// The document that did change. The version number points
+    /// to the version after all provided content changes have
+    /// been applied.
+    pub text_document: VersionedTextDocumentIdentifier,
+    /// The actual content changes. The content changes describe single state changes
+    /// to the document. So if there are two content changes c1 (at array index 0) and
+    /// c2 (at array index 1) for a document in state S then c1 moves the document from
+    /// S to S' and c2 from S' to S''. So c1 is computed on the state S and c2 is computed
+    /// on the state S'.
+    ///
+    /// To mirror the content of a document using change events use the following approach:
+    /// - start with the same initial content
+    /// - apply the 'textDocument/didChange' notifications in the order you receive them.
+    /// - apply the `TextDocumentContentChangeEvent`s in a single notification in the order
+    ///   you receive them.
+    pub content_changes: Vec<TextDocumentContentChangeEvent>,
+}
+impl DidChangeTextDocumentParams {
+    #[must_use]
+    pub const fn new(
+        text_document: VersionedTextDocumentIdentifier,
+        content_changes: Vec<TextDocumentContentChangeEvent>,
+    ) -> Self {
+        Self {
+            text_document,
+            content_changes,
+        }
+    }
+}
+
+/// Describe options to be used when registered for text document change events.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentChangeRegistrationOptions {
+    /// How documents are synced to the server.
+    pub sync_kind: TextDocumentSyncKind,
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+}
+impl TextDocumentChangeRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        sync_kind: TextDocumentSyncKind,
+        text_document_registration_options: TextDocumentRegistrationOptions,
+    ) -> Self {
+        Self {
+            sync_kind,
+            text_document_registration_options,
+        }
+    }
+}
+
+/// The parameters sent in a close text document notification
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidCloseTextDocumentParams {
+    /// The document that was closed.
+    pub text_document: TextDocumentIdentifier,
+}
+impl DidCloseTextDocumentParams {
+    #[must_use]
+    pub const fn new(text_document: TextDocumentIdentifier) -> Self {
+        Self { text_document }
+    }
+}
+
+/// The parameters sent in a save text document notification
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DidSaveTextDocumentParams {
+    /// The document that was saved.
+    pub text_document: TextDocumentIdentifier,
+    /// Optional the content when saved. Depends on the includeText value
+    /// when the save notification was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+impl DidSaveTextDocumentParams {
+    #[must_use]
+    pub const fn new(text_document: TextDocumentIdentifier, text: Option<String>) -> Self {
+        Self {
+            text_document,
+            text,
+        }
+    }
+}
+
+/// Save registration options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentSaveRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub save_options: SaveOptions,
+}
+impl TextDocumentSaveRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        save_options: SaveOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            save_options,
+        }
+    }
+}
+
+/// The parameters sent in a will save text document notification.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct WillSaveTextDocumentParams {
+    /// The document that will be saved.
+    pub text_document: TextDocumentIdentifier,
+    /// The 'TextDocumentSaveReason'.
+    pub reason: TextDocumentSaveReason,
+}
+impl WillSaveTextDocumentParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        reason: TextDocumentSaveReason,
+    ) -> Self {
+        Self {
+            text_document,
+            reason,
+        }
+    }
+}
+
+/// A text edit applicable to a text document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextEdit {
+    /// The range of the text document to be manipulated. To insert
+    /// text into a document create a range where start === end.
+    pub range: Range,
+    /// The string to be inserted. For delete operations use an
+    /// empty string.
+    pub new_text: String,
+}
+impl TextEdit {
+    #[must_use]
+    pub const fn new(range: Range, new_text: String) -> Self {
+        Self { range, new_text }
+    }
+}
+
+/// The watched files change notification's parameters.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeWatchedFilesParams {
+    /// The actual file events.
+    pub changes: Vec<FileEvent>,
+}
+impl DidChangeWatchedFilesParams {
+    #[must_use]
+    pub const fn new(changes: Vec<FileEvent>) -> Self {
+        Self { changes }
+    }
+}
+
+/// Describe options to be used when registered for text document change events.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeWatchedFilesRegistrationOptions {
+    /// The watchers to register.
+    pub watchers: Vec<FileSystemWatcher>,
+}
+impl DidChangeWatchedFilesRegistrationOptions {
+    #[must_use]
+    pub const fn new(watchers: Vec<FileSystemWatcher>) -> Self {
+        Self { watchers }
+    }
+}
+
+/// The publish diagnostic notification's parameters.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishDiagnosticsParams {
+    /// The URI for which diagnostic information is reported.
+    pub uri: Uri,
+    /// Optional the version number of the document the diagnostics are published for.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    /// An array of diagnostic information items.
+    pub diagnostics: Vec<Diagnostic>,
+}
+impl PublishDiagnosticsParams {
+    #[must_use]
+    pub const fn new(uri: Uri, version: Option<i32>, diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            uri,
+            version,
+            diagnostics,
+        }
+    }
+}
+
+/// Completion parameters
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionParams {
+    /// The completion context. This is only available it the client specifies
+    /// to send this using the client capability `textDocument.completion.contextSupport === true`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<CompletionContext>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl CompletionParams {
+    #[must_use]
+    pub const fn new(
+        context: Option<CompletionContext>,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            context,
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// A completion item represents a text snippet that is
+/// proposed to complete text that is being typed.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItem {
+    /// The label of this completion item.
+    ///
+    /// The label property is also by default the text that
+    /// is inserted when selecting this completion.
+    ///
+    /// If label details are provided the label itself should
+    /// be an unqualified name of the completion item.
+    pub label: String,
+    /// Additional details for the label
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_details: Option<CompletionItemLabelDetails>,
+    /// The kind of this completion item. Based of the kind
+    /// an icon is chosen by the editor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CompletionItemKind>,
+    /// Tags for this completion item.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CompletionItemTag>>,
+    /// A human-readable string with additional information
+    /// about this item, like type or symbol information.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// A human-readable string that represents a doc-comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Documentation>,
+    /// Indicates if this item is deprecated.
+    /// @deprecated Use `tags` instead.
+    #[deprecated(note = "Use `tags` instead.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    /// Select this item when showing.
+    ///
+    /// *Note* that only one completion item can be selected and that the
+    /// tool / client decides which item that is. The rule is that the *first*
+    /// item of those that match best is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preselect: Option<bool>,
+    /// A string that should be used when comparing this item
+    /// with other items. When `falsy` the [label][`CompletionItem::label`]
+    /// is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_text: Option<String>,
+    /// A string that should be used when filtering a set of
+    /// completion items. When `falsy` the [label][`CompletionItem::label`]
+    /// is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_text: Option<String>,
+    /// A string that should be inserted into a document when selecting
+    /// this completion. When `falsy` the [label][`CompletionItem::label`]
+    /// is used.
+    ///
+    /// The `insertText` is subject to interpretation by the client side.
+    /// Some tools might not take the string literally. For example
+    /// VS Code when code complete is requested in this example
+    /// `con<cursor position>` and a completion item with an `insertText` of
+    /// `console` is provided it will only insert `sole`. Therefore it is
+    /// recommended to use `textEdit` instead since it avoids additional client
+    /// side interpretation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text: Option<String>,
+    /// The format of the insert text. The format applies to both the
+    /// `insertText` property and the `newText` property of a provided
+    /// `textEdit`. If omitted defaults to `InsertTextFormat.PlainText`.
+    ///
+    /// Please note that the insertTextFormat doesn't apply to
+    /// `additionalTextEdits`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_format: Option<InsertTextFormat>,
+    /// How whitespace and indentation is handled during completion
+    /// item insertion. If not provided the clients default value depends on
+    /// the `textDocument.completion.insertTextMode` client capability.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_mode: Option<InsertTextMode>,
+    /// An [edit][TextEdit] which is applied to a document when selecting
+    /// this completion. When an edit is provided the value of
+    /// [insertText][`CompletionItem::insertText`] is ignored.
+    ///
+    /// Most editors support two different operations when accepting a completion
+    /// item. One is to insert a completion text and the other is to replace an
+    /// existing text with a completion text. Since this can usually not be
+    /// predetermined by a server it can report both ranges. Clients need to
+    /// signal support for `InsertReplaceEdits` via the
+    /// `textDocument.completion.insertReplaceSupport` client capability
+    /// property.
+    ///
+    /// *Note 1:* The text edit's range as well as both ranges from an insert
+    /// replace edit must be a [single line] and they must contain the position
+    /// at which completion has been requested.
+    /// *Note 2:* If an `InsertReplaceEdit` is returned the edit's insert range
+    /// must be a prefix of the edit's replace range, that means it must be
+    /// contained and starting at the same position.
+    ///
+    /// @since 3.16.0 additional type `InsertReplaceEdit`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_edit: Option<CompletionItemTextEdit>,
+    /// The edit text used if the completion item is part of a CompletionList and
+    /// CompletionList defines an item default for the text edit range.
+    ///
+    /// Clients will only honor this property if they opt into completion list
+    /// item defaults using the capability `completionList.itemDefaults`.
+    ///
+    /// If not provided and a list's default range is provided the label
+    /// property is used as a text.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_edit_text: Option<String>,
+    /// An optional array of additional [text edits][TextEdit] that are applied when
+    /// selecting this completion. Edits must not overlap (including the same insert position)
+    /// with the main [edit][`CompletionItem::textEdit`] nor with themselves.
+    ///
+    /// Additional text edits should be used to change text unrelated to the current cursor position
+    /// (for example adding an import statement at the top of the file if the completion item will
+    /// insert an unqualified type).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_text_edits: Option<Vec<TextEdit>>,
+    /// An optional set of characters that when pressed while this completion is active will accept it first and
+    /// then type that character. *Note* that all commit characters should have `length=1` and that superfluous
+    /// characters will be ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_characters: Option<Vec<String>>,
+    /// An optional [command][Command] that is executed *after* inserting this completion. *Note* that
+    /// additional modifications to the current document should be described with the
+    /// [additionalTextEdits][`CompletionItem::additionalTextEdits`]-property.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+    /// A data entry field that is preserved on a completion item between a
+    /// [`CompletionRequest`] and a [`CompletionResolveRequest`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+
+/// Represents a collection of [completion items][CompletionItem] to be presented
+/// in the editor.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionList {
+    /// This list it not complete. Further typing results in recomputing this list.
+    ///
+    /// Recomputed lists have all their items replaced (not appended) in the
+    /// incomplete completion sessions.
+    pub is_incomplete: bool,
+    /// In many cases the items of an actual completion result share the same
+    /// value for properties like `commitCharacters` or the range of a text
+    /// edit. A completion list can therefore define item defaults which will
+    /// be used if a completion item itself doesn't specify the value.
+    ///
+    /// If a completion list specifies a default value and a completion item
+    /// also specifies a corresponding value, the rules for combining these are
+    /// defined by `applyKinds` (if the client supports it), defaulting to
+    /// ApplyKind.Replace.
+    ///
+    /// Servers are only allowed to return default values if the client
+    /// signals support for this via the `completionList.itemDefaults`
+    /// capability.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_defaults: Option<CompletionItemDefaults>,
+    /// Specifies how fields from a completion item should be combined with those
+    /// from `completionList.itemDefaults`.
+    ///
+    /// If unspecified, all fields will be treated as ApplyKind.Replace.
+    ///
+    /// If a field's value is ApplyKind.Replace, the value from a completion item
+    /// (if provided and not `null`) will always be used instead of the value
+    /// from `completionItem.itemDefaults`.
+    ///
+    /// If a field's value is ApplyKind.Merge, the values will be merged using
+    /// the rules defined against each field below.
+    ///
+    /// Servers are only allowed to return `applyKind` if the client
+    /// signals support for this via the `completionList.applyKindSupport`
+    /// capability.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_kind: Option<CompletionItemApplyKinds>,
+    /// The completion items.
+    pub items: Vec<CompletionItem>,
+}
+impl CompletionList {
+    #[must_use]
+    pub const fn new(
+        is_incomplete: bool,
+        item_defaults: Option<CompletionItemDefaults>,
+        apply_kind: Option<CompletionItemApplyKinds>,
+        items: Vec<CompletionItem>,
+    ) -> Self {
+        Self {
+            is_incomplete,
+            item_defaults,
+            apply_kind,
+            items,
+        }
+    }
+}
+
+/// Registration options for a [`CompletionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub completion_options: CompletionOptions,
+}
+impl CompletionRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        completion_options: CompletionOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            completion_options,
+        }
+    }
+}
+
+/// Parameters for a [`HoverRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl HoverParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// The result of a hover request.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct Hover {
+    /// The hover's content
+    pub contents: Contents,
+    /// An optional range inside the text document that is used to
+    /// visualize the hover, e.g. by changing the background color.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
+}
+impl Hover {
+    #[must_use]
+    pub const fn new(contents: Contents, range: Option<Range>) -> Self {
+        Self { contents, range }
+    }
+}
+
+/// Registration options for a [`HoverRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub hover_options: HoverOptions,
+}
+impl HoverRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        hover_options: HoverOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            hover_options,
+        }
+    }
+}
+
+/// Parameters for a [`SignatureHelpRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpParams {
+    /// The signature help context. This is only available if the client specifies
+    /// to send this using the client capability `textDocument.signatureHelp.contextSupport === true`
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<SignatureHelpContext>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl SignatureHelpParams {
+    #[must_use]
+    pub const fn new(
+        context: Option<SignatureHelpContext>,
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            context,
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Signature help represents the signature of something
+/// callable. There can be multiple signature but only one
+/// active and only one active parameter.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelp {
+    /// One or more signatures.
+    pub signatures: Vec<SignatureInformation>,
+    /// The active signature. If omitted or the value lies outside the
+    /// range of `signatures` the value defaults to zero or is ignored if
+    /// the `SignatureHelp` has no signatures.
+    ///
+    /// Whenever possible implementors should make an active decision about
+    /// the active signature and shouldn't rely on a default value.
+    ///
+    /// In future version of the protocol this property might become
+    /// mandatory to better express this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_signature: Option<u32>,
+    /// The active parameter of the active signature.
+    ///
+    /// If `null`, no parameter of the signature is active (for example a named
+    /// argument that does not match any declared parameters). This is only valid
+    /// if the client specifies the client capability
+    /// `textDocument.signatureHelp.noActiveParameterSupport === true`
+    ///
+    /// If omitted or the value lies outside the range of
+    /// `signatures[activeSignature].parameters` defaults to 0 if the active
+    /// signature has parameters.
+    ///
+    /// If the active signature has no parameters it is ignored.
+    ///
+    /// In future version of the protocol this property might become
+    /// mandatory (but still nullable) to better express the active parameter if
+    /// the active signature does have any.
+    ///
+    /// Since version 3.16.0 the `SignatureInformation` itself provides a
+    /// `activeParameter` property and it should be used instead of this one.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_parameter: Option<ActiveParameter>,
+}
+impl SignatureHelp {
+    #[must_use]
+    pub const fn new(
+        signatures: Vec<SignatureInformation>,
+        active_signature: Option<u32>,
+        active_parameter: Option<ActiveParameter>,
+    ) -> Self {
+        Self {
+            signatures,
+            active_signature,
+            active_parameter,
+        }
+    }
+}
+
+/// Registration options for a [`SignatureHelpRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub signature_help_options: SignatureHelpOptions,
+}
+impl SignatureHelpRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        signature_help_options: SignatureHelpOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            signature_help_options,
+        }
+    }
+}
+
+/// Parameters for a [`DefinitionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl DefinitionParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Registration options for a [`DefinitionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub definition_options: DefinitionOptions,
+}
+impl DefinitionRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        definition_options: DefinitionOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            definition_options,
+        }
+    }
+}
+
+/// Parameters for a [`ReferencesRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceParams {
+    pub context: ReferenceContext,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl ReferenceParams {
+    #[must_use]
+    pub const fn new(
+        context: ReferenceContext,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            context,
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Registration options for a [`ReferencesRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub reference_options: ReferenceOptions,
+}
+impl ReferenceRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        reference_options: ReferenceOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            reference_options,
+        }
+    }
+}
+
+/// Parameters for a [`DocumentHighlightRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlightParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl DocumentHighlightParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            partial_result_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// A document highlight is a range inside a text document which deserves
+/// special attention. Usually a document highlight is visualized by changing
+/// the background color of its range.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlight {
+    /// The range this highlight applies to.
+    pub range: Range,
+    /// The highlight kind, default is [text][`DocumentHighlightKind::Text`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DocumentHighlightKind>,
+}
+impl DocumentHighlight {
+    #[must_use]
+    pub const fn new(range: Range, kind: Option<DocumentHighlightKind>) -> Self {
+        Self { range, kind }
+    }
+}
+
+/// Registration options for a [`DocumentHighlightRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlightRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_highlight_options: DocumentHighlightOptions,
+}
+impl DocumentHighlightRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_highlight_options: DocumentHighlightOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_highlight_options,
+        }
+    }
+}
+
+/// Parameters for a [`DocumentSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbolParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl DocumentSymbolParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Represents information about programming constructs like variables, classes,
+/// interfaces etc.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolInformation {
+    /// Indicates if this symbol is deprecated.
+    ///
+    /// @deprecated Use tags instead
+    #[deprecated(note = "Use tags instead")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    /// The location of this symbol. The location's range is used by a tool
+    /// to reveal the location in the editor. If the symbol is selected in the
+    /// tool the range's start information is used to position the cursor. So
+    /// the range usually spans more than the actual symbol's name and does
+    /// normally include things like visibility modifiers.
+    ///
+    /// The range doesn't have to denote a node range in the sense of an abstract
+    /// syntax tree. It can therefore not be used to re-construct a hierarchy of
+    /// the symbols.
+    pub location: Location,
+    #[serde(flatten)]
+    pub base_symbol_information: BaseSymbolInformation,
+}
+impl SymbolInformation {
+    #[must_use]
+    pub const fn new(
+        deprecated: Option<bool>,
+        location: Location,
+        base_symbol_information: BaseSymbolInformation,
+    ) -> Self {
+        Self {
+            deprecated,
+            location,
+            base_symbol_information,
+        }
+    }
+}
+
+/// Represents programming constructs like variables, classes, interfaces etc.
+/// that appear in a document. Document symbols can be hierarchical and they
+/// have two ranges: one that encloses its definition and one that points to
+/// its most interesting range, e.g. the range of an identifier.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbol {
+    /// The name of this symbol. Will be displayed in the user interface and therefore must not be
+    /// an empty string or a string only consisting of white spaces.
+    pub name: String,
+    /// More detail for this symbol, e.g the signature of a function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The kind of this symbol.
+    pub kind: SymbolKind,
+    /// Tags for this document symbol.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<SymbolTag>>,
+    /// Indicates if this symbol is deprecated.
+    ///
+    /// @deprecated Use tags instead
+    #[deprecated(note = "Use tags instead")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    /// The range enclosing this symbol not including leading/trailing whitespace but everything else
+    /// like comments. This information is typically used to determine if the clients cursor is
+    /// inside the symbol to reveal in the symbol in the UI.
+    pub range: Range,
+    /// The range that should be selected and revealed when this symbol is being picked, e.g the name of a function.
+    /// Must be contained by the `range`.
+    pub selection_range: Range,
+    /// Children of this symbol, e.g. properties of a class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<DocumentSymbol>>,
+}
+impl DocumentSymbol {
+    #[must_use]
+    pub const fn new(
+        name: String,
+        detail: Option<String>,
+        kind: SymbolKind,
+        tags: Option<Vec<SymbolTag>>,
+        deprecated: Option<bool>,
+        range: Range,
+        selection_range: Range,
+        children: Option<Vec<DocumentSymbol>>,
+    ) -> Self {
+        Self {
+            name,
+            detail,
+            kind,
+            tags,
+            deprecated,
+            range,
+            selection_range,
+            children,
+        }
+    }
+}
+
+/// Registration options for a [`DocumentSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbolRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_symbol_options: DocumentSymbolOptions,
+}
+impl DocumentSymbolRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_symbol_options: DocumentSymbolOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_symbol_options,
+        }
+    }
+}
+
+/// The parameters of a [`CodeActionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionParams {
+    /// The document in which the command was invoked.
+    pub text_document: TextDocumentIdentifier,
+    /// The range for which the command was invoked.
+    pub range: Range,
+    /// Context carrying additional information.
+    pub context: CodeActionContext,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl CodeActionParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        context: CodeActionContext,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            range,
+            context,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// Represents a reference to a command. Provides a title which
+/// will be used to represent a command in the UI and, optionally,
+/// an array of arguments which will be passed to the command handler
+/// function when invoked.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Command {
+    /// Title of the command, like `save`.
+    pub title: String,
+    /// An optional tooltip.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// The identifier of the actual command handler.
+    pub command: String,
+    /// Arguments that the command handler should be
+    /// invoked with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<LSPAny>>,
+}
+impl Command {
+    #[must_use]
+    pub const fn new(
+        title: String,
+        tooltip: Option<String>,
+        command: String,
+        arguments: Option<Vec<LSPAny>>,
+    ) -> Self {
+        Self {
+            title,
+            tooltip,
+            command,
+            arguments,
+        }
+    }
+}
+
+/// A code action represents a change that can be performed in code, e.g. to fix a problem or
+/// to refactor code.
+///
+/// A CodeAction must set either `edit` and/or a `command`. If both are supplied, the `edit` is applied first, then the `command` is executed.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeAction {
+    /// A short, human-readable, title for this code action.
+    pub title: String,
+    /// The kind of the code action.
+    ///
+    /// Used to filter code actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CodeActionKind>,
+    /// The diagnostics that this code action resolves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<Diagnostic>>,
+    /// Marks this as a preferred action. Preferred actions are used by the `auto fix` command and can be targeted
+    /// by keybindings.
+    ///
+    /// A quick fix should be marked preferred if it properly addresses the underlying error.
+    /// A refactoring should be marked preferred if it is the most reasonable choice of actions to take.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_preferred: Option<bool>,
+    /// Marks that the code action cannot currently be applied.
+    ///
+    /// Clients should follow the following guidelines regarding disabled code actions:
+    ///
+    ///   - Disabled code actions are not shown in automatic [lightbulbs](https://code.visualstudio.com/docs/editor/editingevolved#_code-action)
+    ///     code action menus.
+    ///
+    ///   - Disabled actions are shown as faded out in the code action menu when the user requests a more specific type
+    ///     of code action, such as refactorings.
+    ///
+    ///   - If the user has a [keybinding](https://code.visualstudio.com/docs/editor/refactoring#_keybindings-for-code-actions)
+    ///     that auto applies a code action and only disabled code actions are returned, the client should show the user an
+    ///     error message with `reason` in the editor.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<CodeActionDisabled>,
+    /// The workspace edit this code action performs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit: Option<WorkspaceEdit>,
+    /// A command this code action executes. If a code action
+    /// provides an edit and a command, first the edit is
+    /// executed and then the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+    /// A data entry field that is preserved on a code action between
+    /// a `textDocument/codeAction` and a `codeAction/resolve` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+    /// Tags for this code action.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CodeActionTag>>,
+}
+impl CodeAction {
+    #[must_use]
+    pub const fn new(
+        title: String,
+        kind: Option<CodeActionKind>,
+        diagnostics: Option<Vec<Diagnostic>>,
+        is_preferred: Option<bool>,
+        disabled: Option<CodeActionDisabled>,
+        edit: Option<WorkspaceEdit>,
+        command: Option<Command>,
+        data: Option<LSPAny>,
+        tags: Option<Vec<CodeActionTag>>,
+    ) -> Self {
+        Self {
+            title,
+            kind,
+            diagnostics,
+            is_preferred,
+            disabled,
+            edit,
+            command,
+            data,
+            tags,
+        }
+    }
+}
+
+/// Registration options for a [`CodeActionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub code_action_options: CodeActionOptions,
+}
+impl CodeActionRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        code_action_options: CodeActionOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            code_action_options,
+        }
+    }
+}
+
+/// The parameters of a [`WorkspaceSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbolParams {
+    /// A query string to filter symbols by. Clients may send an empty
+    /// string here to request all symbols.
+    ///
+    /// The `query`-parameter should be interpreted in a *relaxed way* as editors
+    /// will apply their own highlighting and scoring on the results. A good rule
+    /// of thumb is to match case-insensitive and to simply check that the
+    /// characters of *query* appear in their order in a candidate symbol.
+    /// Servers shouldn't use prefix, substring, or similar strict matching.
+    pub query: String,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl WorkspaceSymbolParams {
+    #[must_use]
+    pub const fn new(
+        query: String,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            query,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A special workspace symbol that supports locations without a range.
+///
+/// See also SymbolInformation.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbol {
+    /// The location of the symbol. Whether a server is allowed to
+    /// return a location without a range depends on the client
+    /// capability `workspace.symbol.resolveSupport`.
+    ///
+    /// See SymbolInformation#location for more details.
+    pub location: WorkspaceSymbolLocation,
+    /// A data entry field that is preserved on a workspace symbol between a
+    /// workspace symbol request and a workspace symbol resolve request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+    #[serde(flatten)]
+    pub base_symbol_information: BaseSymbolInformation,
+}
+impl WorkspaceSymbol {
+    #[must_use]
+    pub const fn new(
+        location: WorkspaceSymbolLocation,
+        data: Option<LSPAny>,
+        base_symbol_information: BaseSymbolInformation,
+    ) -> Self {
+        Self {
+            location,
+            data,
+            base_symbol_information,
+        }
+    }
+}
+
+/// Registration options for a [`WorkspaceSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbolRegistrationOptions {
+    #[serde(flatten)]
+    pub workspace_symbol_options: WorkspaceSymbolOptions,
+}
+impl WorkspaceSymbolRegistrationOptions {
+    #[must_use]
+    pub const fn new(workspace_symbol_options: WorkspaceSymbolOptions) -> Self {
+        Self {
+            workspace_symbol_options,
+        }
+    }
+}
+
+/// The parameters of a [`CodeLensRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLensParams {
+    /// The document to request code lens for.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl CodeLensParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A code lens represents a [command][Command] that should be shown along with
+/// source text, like the number of references, a way to run tests, etc.
+///
+/// A code lens is _unresolved_ when no command is associated to it. For performance
+/// reasons the creation of a code lens and resolving should be done in two stages.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLens {
+    /// The range in which this code lens is valid. Should only span a single line.
+    pub range: Range,
+    /// The command this code lens represents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+    /// A data entry field that is preserved on a code lens item between
+    /// a [`CodeLensRequest`] and a [`CodeLensResolveRequest`]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl CodeLens {
+    #[must_use]
+    pub const fn new(range: Range, command: Option<Command>, data: Option<LSPAny>) -> Self {
+        Self {
+            range,
+            command,
+            data,
+        }
+    }
+}
+
+/// Registration options for a [`CodeLensRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLensRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub code_lens_options: CodeLensOptions,
+}
+impl CodeLensRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        code_lens_options: CodeLensOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            code_lens_options,
+        }
+    }
+}
+
+/// The parameters of a [`DocumentLinkRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLinkParams {
+    /// The document to provide document links for.
+    pub text_document: TextDocumentIdentifier,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub partial_result_params: PartialResultParams,
+}
+impl DocumentLinkParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        work_done_progress_params: WorkDoneProgressParams,
+        partial_result_params: PartialResultParams,
+    ) -> Self {
+        Self {
+            text_document,
+            work_done_progress_params,
+            partial_result_params,
+        }
+    }
+}
+
+/// A document link is a range in a text document that links to an internal or external resource, like another
+/// text document or a web site.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLink {
+    /// The range this link applies to.
+    pub range: Range,
+    /// The uri this link points to. If missing a resolve request is sent later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Uri>,
+    /// The tooltip text when you hover over this link.
+    ///
+    /// If a tooltip is provided, is will be displayed in a string that includes instructions on how to
+    /// trigger the link, such as `{0} (ctrl + click)`. The specific instructions vary depending on OS,
+    /// user settings, and localization.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// A data entry field that is preserved on a document link between a
+    /// DocumentLinkRequest and a DocumentLinkResolveRequest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl DocumentLink {
+    #[must_use]
+    pub const fn new(
+        range: Range,
+        target: Option<Uri>,
+        tooltip: Option<String>,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            range,
+            target,
+            tooltip,
+            data,
+        }
+    }
+}
+
+/// Registration options for a [`DocumentLinkRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLinkRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_link_options: DocumentLinkOptions,
+}
+impl DocumentLinkRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_link_options: DocumentLinkOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_link_options,
+        }
+    }
+}
+
+/// The parameters of a [`DocumentFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingParams {
+    /// The document to format.
+    pub text_document: TextDocumentIdentifier,
+    /// The format options.
+    pub options: FormattingOptions,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+}
+impl DocumentFormattingParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        options: FormattingOptions,
+        work_done_progress_params: WorkDoneProgressParams,
+    ) -> Self {
+        Self {
+            text_document,
+            options,
+            work_done_progress_params,
+        }
+    }
+}
+
+/// Registration options for a [`DocumentFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_formatting_options: DocumentFormattingOptions,
+}
+impl DocumentFormattingRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_formatting_options: DocumentFormattingOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_formatting_options,
+        }
+    }
+}
+
+/// The parameters of a [`DocumentRangeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangeFormattingParams {
+    /// The document to format.
+    pub text_document: TextDocumentIdentifier,
+    /// The range to format
+    pub range: Range,
+    /// The format options
+    pub options: FormattingOptions,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+}
+impl DocumentRangeFormattingParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        range: Range,
+        options: FormattingOptions,
+        work_done_progress_params: WorkDoneProgressParams,
+    ) -> Self {
+        Self {
+            text_document,
+            range,
+            options,
+            work_done_progress_params,
+        }
+    }
+}
+
+/// Registration options for a [`DocumentRangeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangeFormattingRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_range_formatting_options: DocumentRangeFormattingOptions,
+}
+impl DocumentRangeFormattingRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_range_formatting_options: DocumentRangeFormattingOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_range_formatting_options,
+        }
+    }
+}
+
+/// The parameters of a [`DocumentRangesFormattingRequest`].
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangesFormattingParams {
+    /// The document to format.
+    pub text_document: TextDocumentIdentifier,
+    /// The ranges to format
+    pub ranges: Vec<Range>,
+    /// The format options
+    pub options: FormattingOptions,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+}
+impl DocumentRangesFormattingParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        ranges: Vec<Range>,
+        options: FormattingOptions,
+        work_done_progress_params: WorkDoneProgressParams,
+    ) -> Self {
+        Self {
+            text_document,
+            ranges,
+            options,
+            work_done_progress_params,
+        }
+    }
+}
+
+/// The parameters of a [`DocumentOnTypeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentOnTypeFormattingParams {
+    /// The document to format.
+    pub text_document: TextDocumentIdentifier,
+    /// The position around which the on type formatting should happen.
+    /// This is not necessarily the exact position where the character denoted
+    /// by the property `ch` got typed.
+    pub position: Position,
+    /// The character that has been typed that triggered the formatting
+    /// on type request. That is not necessarily the last character that
+    /// got inserted into the document since the client could auto insert
+    /// characters as well (e.g. like automatic brace completion).
+    pub ch: String,
+    /// The formatting options.
+    pub options: FormattingOptions,
+}
+impl DocumentOnTypeFormattingParams {
+    #[must_use]
+    pub const fn new(
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        ch: String,
+        options: FormattingOptions,
+    ) -> Self {
+        Self {
+            text_document,
+            position,
+            ch,
+            options,
+        }
+    }
+}
+
+/// Registration options for a [`DocumentOnTypeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentOnTypeFormattingRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub document_on_type_formatting_options: DocumentOnTypeFormattingOptions,
+}
+impl DocumentOnTypeFormattingRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        document_on_type_formatting_options: DocumentOnTypeFormattingOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            document_on_type_formatting_options,
+        }
+    }
+}
+
+/// The parameters of a [`RenameRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameParams {
+    /// The new name of the symbol. If the given name is not valid the
+    /// request must return a [`ResponseError`] with an
+    /// appropriate message set.
+    pub new_name: String,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl RenameParams {
+    #[must_use]
+    pub const fn new(
+        new_name: String,
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            new_name,
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// Registration options for a [`RenameRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameRegistrationOptions {
+    #[serde(flatten)]
+    pub text_document_registration_options: TextDocumentRegistrationOptions,
+    #[serde(flatten)]
+    pub rename_options: RenameOptions,
+}
+impl RenameRegistrationOptions {
+    #[must_use]
+    pub const fn new(
+        text_document_registration_options: TextDocumentRegistrationOptions,
+        rename_options: RenameOptions,
+    ) -> Self {
+        Self {
+            text_document_registration_options,
+            rename_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareRenameParams {
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+    #[serde(flatten)]
+    pub text_document_position_params: TextDocumentPositionParams,
+}
+impl PrepareRenameParams {
+    #[must_use]
+    pub const fn new(
+        work_done_progress_params: WorkDoneProgressParams,
+        text_document_position_params: TextDocumentPositionParams,
+    ) -> Self {
+        Self {
+            work_done_progress_params,
+            text_document_position_params,
+        }
+    }
+}
+
+/// The parameters of a [`ExecuteCommandRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteCommandParams {
+    /// The identifier of the actual command handler.
+    pub command: String,
+    /// Arguments that the command should be invoked with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<LSPAny>>,
+    #[serde(flatten)]
+    pub work_done_progress_params: WorkDoneProgressParams,
+}
+impl ExecuteCommandParams {
+    #[must_use]
+    pub const fn new(
+        command: String,
+        arguments: Option<Vec<LSPAny>>,
+        work_done_progress_params: WorkDoneProgressParams,
+    ) -> Self {
+        Self {
+            command,
+            arguments,
+            work_done_progress_params,
+        }
+    }
+}
+
+/// Registration options for a [`ExecuteCommandRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteCommandRegistrationOptions {
+    #[serde(flatten)]
+    pub execute_command_options: ExecuteCommandOptions,
+}
+impl ExecuteCommandRegistrationOptions {
+    #[must_use]
+    pub const fn new(execute_command_options: ExecuteCommandOptions) -> Self {
+        Self {
+            execute_command_options,
+        }
+    }
+}
+
+/// The parameters passed via an apply workspace edit request.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyWorkspaceEditParams {
+    /// An optional label of the workspace edit. This label is
+    /// presented in the user interface for example on an undo
+    /// stack to undo the workspace edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The edits to apply.
+    pub edit: WorkspaceEdit,
+    /// Additional data about the edit.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<WorkspaceEditMetadata>,
+}
+impl ApplyWorkspaceEditParams {
+    #[must_use]
+    pub const fn new(
+        label: Option<String>,
+        edit: WorkspaceEdit,
+        metadata: Option<WorkspaceEditMetadata>,
+    ) -> Self {
+        Self {
+            label,
+            edit,
+            metadata,
+        }
+    }
+}
+
+/// The result returned from the apply workspace edit request.
+///
+/// @since 3.17 renamed from ApplyWorkspaceEditResponse
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyWorkspaceEditResult {
+    /// Indicates whether the edit was applied or not.
+    pub applied: bool,
+    /// An optional textual description for why the edit was not applied.
+    /// This may be used by the server for diagnostic logging or to provide
+    /// a suitable error for a request that triggered the edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// Depending on the client's failure handling strategy `failedChange` might
+    /// contain the index of the change that failed. This property is only available
+    /// if the client signals a `failureHandlingStrategy` in its client capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_change: Option<u32>,
+}
+impl ApplyWorkspaceEditResult {
+    #[must_use]
+    pub const fn new(
+        applied: bool,
+        failure_reason: Option<String>,
+        failed_change: Option<u32>,
+    ) -> Self {
+        Self {
+            applied,
+            failure_reason,
+            failed_change,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(
+    try_from = "ShadowWorkDoneProgressBegin",
+    into = "ShadowWorkDoneProgressBegin"
+)]
+pub struct WorkDoneProgressBegin {
+    /// Mandatory title of the progress operation. Used to briefly inform about
+    /// the kind of operation being performed.
+    ///
+    /// Examples: "Indexing" or "Linking dependencies".
+    pub title: String,
+    /// Controls if a cancel button should show to allow the user to cancel the
+    /// long running operation. Clients that don't support cancellation are allowed
+    /// to ignore the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    /// Optional, more detailed associated progress message. Contains
+    /// complementary information to the `title`.
+    ///
+    /// Examples: "3/25 files", "project/src/module2", "node_modules/some_dep".
+    /// If unset, the previous progress message (if any) is still valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional progress percentage to display (value 100 is considered 100%).
+    /// If not provided infinite progress is assumed and clients are allowed
+    /// to ignore the `percentage` value in subsequent in report notifications.
+    ///
+    /// The value should be steadily rising. Clients are free to ignore values
+    /// that are not following this rule. The value range is [0, 100].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowWorkDoneProgressBegin {
+    /// Mandatory title of the progress operation. Used to briefly inform about
+    /// the kind of operation being performed.
+    ///
+    /// Examples: "Indexing" or "Linking dependencies".
+    pub title: String,
+    /// Controls if a cancel button should show to allow the user to cancel the
+    /// long running operation. Clients that don't support cancellation are allowed
+    /// to ignore the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    /// Optional, more detailed associated progress message. Contains
+    /// complementary information to the `title`.
+    ///
+    /// Examples: "3/25 files", "project/src/module2", "node_modules/some_dep".
+    /// If unset, the previous progress message (if any) is still valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional progress percentage to display (value 100 is considered 100%).
+    /// If not provided infinite progress is assumed and clients are allowed
+    /// to ignore the `percentage` value in subsequent in report notifications.
+    ///
+    /// The value should be steadily rising. Clients are free to ignore values
+    /// that are not following this rule. The value range is [0, 100].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+    pub kind: String,
+}
+impl TryFrom<ShadowWorkDoneProgressBegin> for WorkDoneProgressBegin {
+    type Error = String;
+    fn try_from(shadow: ShadowWorkDoneProgressBegin) -> Result<Self, Self::Error> {
+        if shadow.kind != "begin" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            title: shadow.title,
+            cancellable: shadow.cancellable,
+            message: shadow.message,
+            percentage: shadow.percentage,
+        })
+    }
+}
+impl From<WorkDoneProgressBegin> for ShadowWorkDoneProgressBegin {
+    fn from(original: WorkDoneProgressBegin) -> Self {
+        Self {
+            title: original.title,
+            cancellable: original.cancellable,
+            message: original.message,
+            percentage: original.percentage,
+            kind: "begin".to_string(),
+        }
+    }
+}
+impl WorkDoneProgressBegin {
+    #[must_use]
+    pub const fn new(
+        title: String,
+        cancellable: Option<bool>,
+        message: Option<String>,
+        percentage: Option<u32>,
+    ) -> Self {
+        Self {
+            title,
+            cancellable,
+            message,
+            percentage,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(
+    try_from = "ShadowWorkDoneProgressReport",
+    into = "ShadowWorkDoneProgressReport"
+)]
+pub struct WorkDoneProgressReport {
+    /// Controls enablement state of a cancel button.
+    ///
+    /// Clients that don't support cancellation or don't support controlling the button's
+    /// enablement state are allowed to ignore the property.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    /// Optional, more detailed associated progress message. Contains
+    /// complementary information to the `title`.
+    ///
+    /// Examples: "3/25 files", "project/src/module2", "node_modules/some_dep".
+    /// If unset, the previous progress message (if any) is still valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional progress percentage to display (value 100 is considered 100%).
+    /// If not provided infinite progress is assumed and clients are allowed
+    /// to ignore the `percentage` value in subsequent in report notifications.
+    ///
+    /// The value should be steadily rising. Clients are free to ignore values
+    /// that are not following this rule. The value range is [0, 100]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowWorkDoneProgressReport {
+    /// Controls enablement state of a cancel button.
+    ///
+    /// Clients that don't support cancellation or don't support controlling the button's
+    /// enablement state are allowed to ignore the property.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    /// Optional, more detailed associated progress message. Contains
+    /// complementary information to the `title`.
+    ///
+    /// Examples: "3/25 files", "project/src/module2", "node_modules/some_dep".
+    /// If unset, the previous progress message (if any) is still valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional progress percentage to display (value 100 is considered 100%).
+    /// If not provided infinite progress is assumed and clients are allowed
+    /// to ignore the `percentage` value in subsequent in report notifications.
+    ///
+    /// The value should be steadily rising. Clients are free to ignore values
+    /// that are not following this rule. The value range is [0, 100]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+    pub kind: String,
+}
+impl TryFrom<ShadowWorkDoneProgressReport> for WorkDoneProgressReport {
+    type Error = String;
+    fn try_from(shadow: ShadowWorkDoneProgressReport) -> Result<Self, Self::Error> {
+        if shadow.kind != "report" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            cancellable: shadow.cancellable,
+            message: shadow.message,
+            percentage: shadow.percentage,
+        })
+    }
+}
+impl From<WorkDoneProgressReport> for ShadowWorkDoneProgressReport {
+    fn from(original: WorkDoneProgressReport) -> Self {
+        Self {
+            cancellable: original.cancellable,
+            message: original.message,
+            percentage: original.percentage,
+            kind: "report".to_string(),
+        }
+    }
+}
+impl WorkDoneProgressReport {
+    #[must_use]
+    pub const fn new(
+        cancellable: Option<bool>,
+        message: Option<String>,
+        percentage: Option<u32>,
+    ) -> Self {
+        Self {
+            cancellable,
+            message,
+            percentage,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(
+    try_from = "ShadowWorkDoneProgressEnd",
+    into = "ShadowWorkDoneProgressEnd"
+)]
+pub struct WorkDoneProgressEnd {
+    /// Optional, a final message indicating to for example indicate the outcome
+    /// of the operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowWorkDoneProgressEnd {
+    /// Optional, a final message indicating to for example indicate the outcome
+    /// of the operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub kind: String,
+}
+impl TryFrom<ShadowWorkDoneProgressEnd> for WorkDoneProgressEnd {
+    type Error = String;
+    fn try_from(shadow: ShadowWorkDoneProgressEnd) -> Result<Self, Self::Error> {
+        if shadow.kind != "end" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            message: shadow.message,
+        })
+    }
+}
+impl From<WorkDoneProgressEnd> for ShadowWorkDoneProgressEnd {
+    fn from(original: WorkDoneProgressEnd) -> Self {
+        Self {
+            message: original.message,
+            kind: "end".to_string(),
+        }
+    }
+}
+impl WorkDoneProgressEnd {
+    #[must_use]
+    pub const fn new(message: Option<String>) -> Self {
+        Self { message }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTraceParams {
+    pub value: TraceValue,
+}
+impl SetTraceParams {
+    #[must_use]
+    pub const fn new(value: TraceValue) -> Self {
+        Self { value }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LogTraceParams {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<String>,
+}
+impl LogTraceParams {
+    #[must_use]
+    pub const fn new(message: String, verbose: Option<String>) -> Self {
+        Self { message, verbose }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelParams {
+    /// The request id to cancel.
+    pub id: Id,
+}
+impl CancelParams {
+    #[must_use]
+    pub const fn new(id: Id) -> Self {
+        Self { id }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressParams {
+    /// The progress token provided by the client or server.
+    pub token: ProgressToken,
+    /// The progress data.
+    pub value: LSPAny,
+}
+
+impl ProgressParams {
+    #[inline]
+    #[must_use]
+    pub const fn new(token: ProgressToken, value: LSPAny) -> Self {
+        Self { token, value }
+    }
+}
+
+/// A parameter literal used in requests to pass a text document and a position inside that
+/// document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentPositionParams {
+    /// The text document.
+    pub text_document: TextDocumentIdentifier,
+    /// The position inside the text document.
+    pub position: Position,
+}
+impl TextDocumentPositionParams {
+    #[must_use]
+    pub const fn new(text_document: TextDocumentIdentifier, position: Position) -> Self {
+        Self {
+            text_document,
+            position,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDoneProgressParams {
+    /// An optional token that a server can use to report work done progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_done_token: Option<ProgressToken>,
+}
+impl WorkDoneProgressParams {
+    #[must_use]
+    pub const fn new(work_done_token: Option<ProgressToken>) -> Self {
+        Self { work_done_token }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialResultParams {
+    /// An optional token that a server can use to report partial results (e.g. streaming) to
+    /// the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_result_token: Option<ProgressToken>,
+}
+impl PartialResultParams {
+    #[must_use]
+    pub const fn new(partial_result_token: Option<ProgressToken>) -> Self {
+        Self {
+            partial_result_token,
+        }
+    }
+}
+
+/// Represents the connection of two locations. Provides additional metadata over normal [locations][Location],
+/// including an origin range.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationLink {
+    /// Span of the origin of this link.
+    ///
+    /// Used as the underlined span for mouse interaction. Defaults to the word range at
+    /// the definition position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_selection_range: Option<Range>,
+    /// The target resource identifier of this link.
+    pub target_uri: Uri,
+    /// The full target range of this link. If the target for example is a symbol then target range is the
+    /// range enclosing this symbol not including leading/trailing whitespace but everything else
+    /// like comments. This information is typically used to highlight the range in the editor.
+    pub target_range: Range,
+    /// The range that should be selected and revealed when this link is being followed, e.g the name of a function.
+    /// Must be contained by the `targetRange`. See also `DocumentSymbol#range`
+    pub target_selection_range: Range,
+}
+impl LocationLink {
+    #[must_use]
+    pub const fn new(
+        origin_selection_range: Option<Range>,
+        target_uri: Uri,
+        target_range: Range,
+        target_selection_range: Range,
+    ) -> Self {
+        Self {
+            origin_selection_range,
+            target_uri,
+            target_range,
+            target_selection_range,
+        }
+    }
+}
+
+/// A range in a text document expressed as (zero-based) start and end positions.
+///
+/// If you want to specify a range that contains a line including the line ending
+/// character(s) then use an end position denoting the start of the next line.
+/// For example:
+/// ```ts
+/// {
+///     start: { line: 5, character: 23 }
+///     end : { line 6, character : 0 }
+/// }
+/// ```
+#[derive(
+    Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy, PartialOrd, Ord,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct Range {
+    /// The range's start position.
+    pub start: Position,
+    /// The range's end position.
+    pub end: Position,
+}
+impl Range {
+    #[must_use]
+    pub const fn new(start: Position, end: Position) -> Self {
+        Self { start, end }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplementationOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl ImplementationOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Static registration options to be returned in the initialize
+/// request.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticRegistrationOptions {
+    /// The id used to register the request. The id can be used to deregister
+    /// the request again. See also Registration#id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+impl StaticRegistrationOptions {
+    #[must_use]
+    pub const fn new(id: Option<String>) -> Self {
+        Self { id }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDefinitionOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl TypeDefinitionOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// The workspace folder change event.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFoldersChangeEvent {
+    /// The array of added workspace folders
+    pub added: Vec<WorkspaceFolder>,
+    /// The array of the removed workspace folders
+    pub removed: Vec<WorkspaceFolder>,
+}
+impl WorkspaceFoldersChangeEvent {
+    #[must_use]
+    pub const fn new(added: Vec<WorkspaceFolder>, removed: Vec<WorkspaceFolder>) -> Self {
+        Self { added, removed }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigurationItem {
     /// The scope to get the configuration section for.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope_uri: Option<Url>,
-
-    ///The configuration section asked for.
+    pub scope_uri: Option<Uri>,
+    /// The configuration section asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
 }
-
-mod url_map {
-    use std::fmt;
-    use std::marker::PhantomData;
-
-    use super::*;
-
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<Option<HashMap<Url, V>>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-        V: de::DeserializeOwned,
-    {
-        struct UrlMapVisitor<V> {
-            _marker: PhantomData<V>,
-        }
-
-        impl<V: de::DeserializeOwned> Default for UrlMapVisitor<V> {
-            fn default() -> Self {
-                UrlMapVisitor {
-                    _marker: PhantomData,
-                }
-            }
-        }
-        impl<'de, V: de::DeserializeOwned> de::Visitor<'de> for UrlMapVisitor<V> {
-            type Value = HashMap<Url, V>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("map")
-            }
-
-            fn visit_map<M>(self, mut visitor: M) -> Result<Self::Value, M::Error>
-            where
-                M: de::MapAccess<'de>,
-            {
-                let mut values = HashMap::with_capacity(visitor.size_hint().unwrap_or(0));
-
-                // While there are entries remaining in the input, add them
-                // into our map.
-                while let Some((key, value)) = visitor.next_entry::<Url, _>()? {
-                    values.insert(key, value);
-                }
-
-                Ok(values)
-            }
-        }
-
-        struct OptionUrlMapVisitor<V> {
-            _marker: PhantomData<V>,
-        }
-        impl<V: de::DeserializeOwned> Default for OptionUrlMapVisitor<V> {
-            fn default() -> Self {
-                OptionUrlMapVisitor {
-                    _marker: PhantomData,
-                }
-            }
-        }
-        impl<'de, V: de::DeserializeOwned> de::Visitor<'de> for OptionUrlMapVisitor<V> {
-            type Value = Option<HashMap<Url, V>>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("option")
-            }
-
-            #[inline]
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(None)
-            }
-
-            #[inline]
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(None)
-            }
-
-            #[inline]
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                deserializer
-                    .deserialize_map(UrlMapVisitor::<V>::default())
-                    .map(Some)
-            }
-        }
-
-        // Instantiate our Visitor and ask the Deserializer to drive
-        // it over the input data, resulting in an instance of MyMap.
-        deserializer.deserialize_option(OptionUrlMapVisitor::default())
-    }
-
-    pub fn serialize<S, V>(
-        changes: &Option<HashMap<Url, V>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-        V: serde::Serialize,
-    {
-        use serde::ser::SerializeMap;
-
-        match *changes {
-            Some(ref changes) => {
-                let mut map = serializer.serialize_map(Some(changes.len()))?;
-                for (k, v) in changes {
-                    map.serialize_entry(k.as_str(), v)?;
-                }
-                map.end()
-            }
-            None => serializer.serialize_none(),
-        }
+impl ConfigurationItem {
+    #[must_use]
+    pub const fn new(scope_uri: Option<Uri>, section: Option<String>) -> Self {
+        Self { scope_uri, section }
     }
 }
 
-impl WorkspaceEdit {
-    pub fn new(changes: HashMap<Url, Vec<TextEdit>>) -> WorkspaceEdit {
-        WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            ..Default::default()
-        }
-    }
-}
-
-/// Text documents are identified using a URI. On the protocol level, URIs are passed as strings.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct TextDocumentIdentifier {
-    // !!!!!! Note:
-    // In the spec VersionedTextDocumentIdentifier extends TextDocumentIdentifier
-    // This modelled by "mixing-in" TextDocumentIdentifier in VersionedTextDocumentIdentifier,
-    // so any changes to this type must be effected in the sub-type as well.
-    /// The text document's URI.
-    pub uri: Url,
-}
-
-impl TextDocumentIdentifier {
-    pub fn new(uri: Url) -> TextDocumentIdentifier {
-        TextDocumentIdentifier { uri }
-    }
-}
-
-/// An item to transfer a text document from the client to the server.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// A literal to identify a text document in the client.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct TextDocumentItem {
-    /// The text document's URI.
-    pub uri: Url,
+pub struct TextDocumentIdentifier {
+    /// The text document's uri.
+    pub uri: Uri,
+}
+impl TextDocumentIdentifier {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
 
-    /// The text document's language identifier.
-    pub language_id: String,
+/// Represents a color in RGBA space.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct Color {
+    /// The red component of this color in the range [0-1].
+    pub red: f32,
+    /// The green component of this color in the range [0-1].
+    pub green: f32,
+    /// The blue component of this color in the range [0-1].
+    pub blue: f32,
+    /// The alpha component of this color in the range [0-1].
+    pub alpha: f32,
+}
+impl Color {
+    #[must_use]
+    pub const fn new(red: f32, green: f32, blue: f32, alpha: f32) -> Self {
+        Self {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+}
 
-    /// The version number of this document (it will strictly increase after each
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentColorOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentColorOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl FoldingRangeOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarationOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DeclarationOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Position in a text document expressed as zero-based line and character
+/// offset. Prior to 3.17 the offsets were always based on a UTF-16 string
+/// representation. So a string of the form `a𐐀b` the character offset of the
+/// character `a` is 0, the character offset of `𐐀` is 1 and the character
+/// offset of b is 3 since `𐐀` is represented using two code units in UTF-16.
+/// Since 3.17 clients and servers can agree on a different string encoding
+/// representation (e.g. UTF-8). The client announces it's supported encoding
+/// via the client capability [`general.positionEncodings`](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#clientCapabilities).
+/// The value is an array of position encodings the client supports, with
+/// decreasing preference (e.g. the encoding at index `0` is the most preferred
+/// one). To stay backwards compatible the only mandatory encoding is UTF-16
+/// represented via the string `utf-16`. The server can pick one of the
+/// encodings offered by the client and signals that encoding back to the
+/// client via the initialize result's property
+/// [`capabilities.positionEncoding`](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#serverCapabilities). If the string value
+/// `utf-16` is missing from the client's capability `general.positionEncodings`
+/// servers can safely assume that the client supports UTF-16. If the server
+/// omits the position encoding in its initialize result the encoding defaults
+/// to the string value `utf-16`. Implementation considerations: since the
+/// conversion from one encoding into another requires the content of the
+/// file / line the conversion is best done where the file is read which is
+/// usually on the server side.
+///
+/// Positions are line end character agnostic. So you can not specify a position
+/// that denotes `\r|\n` or `\n|` where `|` represents the character offset.
+///
+/// @since 3.17.0 - support for negotiated position encoding.
+#[derive(
+    Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy, PartialOrd, Ord,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct Position {
+    /// Line position in a document (zero-based).
+    pub line: u32,
+    /// Character offset on a line in a document (zero-based).
+    ///
+    /// The meaning of this offset is determined by the negotiated
+    /// `PositionEncodingKind`.
+    pub character: u32,
+}
+impl Position {
+    #[must_use]
+    pub const fn new(line: u32, character: u32) -> Self {
+        Self { line, character }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRangeOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl SelectionRangeOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Call hierarchy options used during static registration.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CallHierarchyOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl CallHierarchyOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensOptions {
+    /// The legend used by the server
+    pub legend: SemanticTokensLegend,
+    /// Server supports providing semantic tokens for a specific range
+    /// of a document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<SemanticTokensOptionsRange>,
+    /// Server supports providing semantic tokens for a full document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full: Option<Full>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl SemanticTokensOptions {
+    #[must_use]
+    pub const fn new(
+        legend: SemanticTokensLegend,
+        range: Option<SemanticTokensOptionsRange>,
+        full: Option<Full>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            legend,
+            range,
+            full,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensEdit {
+    /// The start offset of the edit.
+    pub start: u32,
+    /// The count of elements to remove.
+    pub delete_count: u32,
+    /// The elements to insert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<u32>>,
+}
+impl SemanticTokensEdit {
+    #[must_use]
+    pub const fn new(start: u32, delete_count: u32, data: Option<Vec<u32>>) -> Self {
+        Self {
+            start,
+            delete_count,
+            data,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEditingRangeOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl LinkedEditingRangeOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Represents information on a file/folder create.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCreate {
+    /// A URI for the location of the file/folder being created.
+    pub uri: Uri,
+}
+impl FileCreate {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
+
+/// Describes textual changes on a text document. A TextDocumentEdit describes all changes
+/// on a document version Si and after they are applied move the document to version Si+1.
+/// So the creator of a TextDocumentEdit doesn't need to sort the array of edits or do any
+/// kind of ordering. However the edits must be non overlapping.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentEdit {
+    /// The text document to change.
+    pub text_document: OptionalVersionedTextDocumentIdentifier,
+    /// The edits to be applied.
+    ///
+    /// @since 3.16.0 - support for AnnotatedTextEdit. This is guarded using a
+    /// client capability.
+    ///
+    /// @since 3.18.0 - support for SnippetTextEdit. This is guarded using a
+    /// client capability.
+    pub edits: Vec<Edit>,
+}
+impl TextDocumentEdit {
+    #[must_use]
+    pub const fn new(
+        text_document: OptionalVersionedTextDocumentIdentifier,
+        edits: Vec<Edit>,
+    ) -> Self {
+        Self {
+            text_document,
+            edits,
+        }
+    }
+}
+
+/// Create file operation.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+#[serde(try_from = "ShadowCreateFile", into = "ShadowCreateFile")]
+pub struct CreateFile {
+    /// The resource to create.
+    pub uri: Uri,
+    /// Additional options
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<CreateFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+struct ShadowCreateFile {
+    /// The resource to create.
+    pub uri: Uri,
+    /// Additional options
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<CreateFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+    pub kind: String,
+}
+impl TryFrom<ShadowCreateFile> for CreateFile {
+    type Error = String;
+    fn try_from(shadow: ShadowCreateFile) -> Result<Self, Self::Error> {
+        if shadow.kind != "create" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            uri: shadow.uri,
+            options: shadow.options,
+            annotation_id: shadow.annotation_id,
+        })
+    }
+}
+impl From<CreateFile> for ShadowCreateFile {
+    fn from(original: CreateFile) -> Self {
+        Self {
+            uri: original.uri,
+            options: original.options,
+            annotation_id: original.annotation_id,
+            kind: "create".to_string(),
+        }
+    }
+}
+impl CreateFile {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        options: Option<CreateFileOptions>,
+        annotation_id: Option<ChangeAnnotationIdentifier>,
+    ) -> Self {
+        Self {
+            uri,
+            options,
+            annotation_id,
+        }
+    }
+}
+
+/// Rename file operation
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+#[serde(try_from = "ShadowRenameFile", into = "ShadowRenameFile")]
+pub struct RenameFile {
+    /// The old (existing) location.
+    pub old_uri: Uri,
+    /// The new location.
+    pub new_uri: Uri,
+    /// Rename options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<RenameFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+struct ShadowRenameFile {
+    /// The old (existing) location.
+    pub old_uri: Uri,
+    /// The new location.
+    pub new_uri: Uri,
+    /// Rename options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<RenameFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+    pub kind: String,
+}
+impl TryFrom<ShadowRenameFile> for RenameFile {
+    type Error = String;
+    fn try_from(shadow: ShadowRenameFile) -> Result<Self, Self::Error> {
+        if shadow.kind != "rename" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            old_uri: shadow.old_uri,
+            new_uri: shadow.new_uri,
+            options: shadow.options,
+            annotation_id: shadow.annotation_id,
+        })
+    }
+}
+impl From<RenameFile> for ShadowRenameFile {
+    fn from(original: RenameFile) -> Self {
+        Self {
+            old_uri: original.old_uri,
+            new_uri: original.new_uri,
+            options: original.options,
+            annotation_id: original.annotation_id,
+            kind: "rename".to_string(),
+        }
+    }
+}
+impl RenameFile {
+    #[must_use]
+    pub const fn new(
+        old_uri: Uri,
+        new_uri: Uri,
+        options: Option<RenameFileOptions>,
+        annotation_id: Option<ChangeAnnotationIdentifier>,
+    ) -> Self {
+        Self {
+            old_uri,
+            new_uri,
+            options,
+            annotation_id,
+        }
+    }
+}
+
+/// Delete file operation
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+#[serde(try_from = "ShadowDeleteFile", into = "ShadowDeleteFile")]
+pub struct DeleteFile {
+    /// The file to delete.
+    pub uri: Uri,
+    /// Delete options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<DeleteFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+struct ShadowDeleteFile {
+    /// The file to delete.
+    pub uri: Uri,
+    /// Delete options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<DeleteFileOptions>,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+    pub kind: String,
+}
+impl TryFrom<ShadowDeleteFile> for DeleteFile {
+    type Error = String;
+    fn try_from(shadow: ShadowDeleteFile) -> Result<Self, Self::Error> {
+        if shadow.kind != "delete" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            uri: shadow.uri,
+            options: shadow.options,
+            annotation_id: shadow.annotation_id,
+        })
+    }
+}
+impl From<DeleteFile> for ShadowDeleteFile {
+    fn from(original: DeleteFile) -> Self {
+        Self {
+            uri: original.uri,
+            options: original.options,
+            annotation_id: original.annotation_id,
+            kind: "delete".to_string(),
+        }
+    }
+}
+impl DeleteFile {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        options: Option<DeleteFileOptions>,
+        annotation_id: Option<ChangeAnnotationIdentifier>,
+    ) -> Self {
+        Self {
+            uri,
+            options,
+            annotation_id,
+        }
+    }
+}
+
+/// Additional information that describes document changes.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeAnnotation {
+    /// A human-readable string describing the actual change. The string
+    /// is rendered prominent in the user interface.
+    pub label: String,
+    /// A flag which indicates that user confirmation is needed
+    /// before applying the change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_confirmation: Option<bool>,
+    /// A human-readable string which is rendered less prominent in
+    /// the user interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+impl ChangeAnnotation {
+    #[must_use]
+    pub const fn new(
+        label: String,
+        needs_confirmation: Option<bool>,
+        description: Option<String>,
+    ) -> Self {
+        Self {
+            label,
+            needs_confirmation,
+            description,
+        }
+    }
+}
+
+/// A filter to describe in which file operation requests or notifications
+/// the server is interested in receiving.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOperationFilter {
+    /// A Uri scheme like `file` or `untitled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// The actual file operation pattern.
+    pub pattern: FileOperationPattern,
+}
+impl FileOperationFilter {
+    #[must_use]
+    pub const fn new(scheme: Option<String>, pattern: FileOperationPattern) -> Self {
+        Self { scheme, pattern }
+    }
+}
+
+/// Represents information on a file/folder rename.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRename {
+    /// A URI for the original location of the file/folder being renamed.
+    pub old_uri: Uri,
+    /// A URI for the new location of the file/folder being renamed.
+    pub new_uri: Uri,
+}
+impl FileRename {
+    #[must_use]
+    pub const fn new(old_uri: Uri, new_uri: Uri) -> Self {
+        Self { old_uri, new_uri }
+    }
+}
+
+/// Represents information on a file/folder delete.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDelete {
+    /// A URI for the location of the file/folder being deleted.
+    pub uri: Uri,
+}
+impl FileDelete {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct MonikerOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl MonikerOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Type hierarchy options used during static registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchyOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl TypeHierarchyOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueContext {
+    /// The stack frame (as a DAP Id) where the execution has stopped.
+    pub frame_id: i32,
+    /// The document range where execution has stopped.
+    /// Typically the end position of the range denotes the line where the inline values are shown.
+    pub stopped_location: Range,
+}
+impl InlineValueContext {
+    #[must_use]
+    pub const fn new(frame_id: i32, stopped_location: Range) -> Self {
+        Self {
+            frame_id,
+            stopped_location,
+        }
+    }
+}
+
+/// Returns inline value information as the complete text to be shown.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueText {
+    /// The document range for which the inline value applies.
+    pub range: Range,
+    /// The text of the inline value.
+    pub text: String,
+}
+impl InlineValueText {
+    #[must_use]
+    pub const fn new(range: Range, text: String) -> Self {
+        Self { range, text }
+    }
+}
+
+/// To compute inline value through a variable lookup.
+///
+/// If only a range is specified, the variable name should
+/// be extracted from the underlying document.
+///
+/// An optional variable name could be used to lookup instead
+/// of the extracted name.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueVariableLookup {
+    /// The document range for which the inline value applies.
+    ///
+    /// The range could be used to extract the variable name
+    /// from the underlying document.
+    pub range: Range,
+    /// If specified the name of the variable to look up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_name: Option<String>,
+    /// How to perform the lookup.
+    pub case_sensitive_lookup: bool,
+}
+impl InlineValueVariableLookup {
+    #[must_use]
+    pub const fn new(
+        range: Range,
+        variable_name: Option<String>,
+        case_sensitive_lookup: bool,
+    ) -> Self {
+        Self {
+            range,
+            variable_name,
+            case_sensitive_lookup,
+        }
+    }
+}
+
+/// To compute an inline value through an expression evaluation.
+///
+/// If only a range is specified, the expression should be
+/// extracted from the underlying document.
+///
+/// An optional expression could be evaluated instead of
+/// the extracted expression.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueEvaluatableExpression {
+    /// The document range for which the inline value applies.
+    ///
+    /// The range could be used to extract the evaluatable expression
+    /// from the underlying document.
+    pub range: Range,
+    /// If specified the expression could be evaluated instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+}
+impl InlineValueEvaluatableExpression {
+    #[must_use]
+    pub const fn new(range: Range, expression: Option<String>) -> Self {
+        Self { range, expression }
+    }
+}
+
+/// Inline value options used during static registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl InlineValueOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// An inlay hint label part allows for interactive and composite labels
+/// of inlay hints.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintLabelPart {
+    /// The value of this label part.
+    pub value: String,
+    /// The tooltip text when you hover over this label part. Depending on
+    /// the client capability `inlayHint.resolveSupport` clients might resolve
+    /// this property late using the resolve request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<Tooltip>,
+    /// An optional source code location that represents this
+    /// label part.
+    ///
+    /// The editor will use this location for the hover and for code navigation
+    /// features: This part will become a clickable link that resolves to the
+    /// definition of the symbol at the given location (not necessarily the
+    /// location itself), it shows the hover that shows at the given location,
+    /// and it shows a context menu with further code navigation commands.
+    ///
+    /// Depending on the client capability `inlayHint.resolveSupport` clients
+    /// might resolve this property late using the resolve request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+    /// An optional command for this label part.
+    ///
+    /// Depending on the client capability `inlayHint.resolveSupport` clients
+    /// might resolve this property late using the resolve request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+}
+impl InlayHintLabelPart {
+    #[must_use]
+    pub const fn new(
+        value: String,
+        tooltip: Option<Tooltip>,
+        location: Option<Location>,
+        command: Option<Command>,
+    ) -> Self {
+        Self {
+            value,
+            tooltip,
+            location,
+            command,
+        }
+    }
+}
+
+/// A `MarkupContent` literal represents a string value which content is interpreted base on its
+/// kind flag. Currently the protocol supports `plaintext` and `markdown` as markup kinds.
+///
+/// If the kind is `markdown` then the value can contain fenced code blocks like in GitHub issues.
+/// See https://help.github.com/articles/creating-and-highlighting-code-blocks/#syntax-highlighting
+///
+/// Here is an example how such a string can be constructed using JavaScript / TypeScript:
+/// ```ts
+/// let markdown: MarkdownContent = {
+///  kind: MarkupKind.Markdown,
+///  value: [
+///    '# Header',
+///    'Some text',
+///    '```typescript',
+///    'someCode();',
+///    '```'
+///  ].join('\n')
+/// };
+/// ```
+///
+/// *Please Note* that clients might sanitize the return markdown. A client could decide to
+/// remove HTML from the markdown to avoid script execution.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkupContent {
+    /// The type of the Markup
+    pub kind: MarkupKind,
+    /// The content itself
+    pub value: String,
+}
+impl MarkupContent {
+    #[must_use]
+    pub const fn new(kind: MarkupKind, value: String) -> Self {
+        Self { kind, value }
+    }
+}
+
+/// Inlay hint options used during static registration.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintOptions {
+    /// The server provides support to resolve additional
+    /// information for an inlay hint item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl InlayHintOptions {
+    #[must_use]
+    pub const fn new(
+        resolve_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            resolve_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// A full diagnostic report with a set of related documents.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedFullDocumentDiagnosticReport {
+    /// Diagnostics of related documents. This information is useful
+    /// in programming languages where code in a file A can generate
+    /// diagnostics in a file B which A depends on. An example of
+    /// such a language is C/C++ where marco definitions in a file
+    /// a.cpp and result in errors in a header file b.hpp.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_documents: Option<HashMap<Uri, RelatedDocument>>,
+    #[serde(flatten)]
+    pub full_document_diagnostic_report: FullDocumentDiagnosticReport,
+}
+impl RelatedFullDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(
+        related_documents: Option<HashMap<Uri, RelatedDocument>>,
+        full_document_diagnostic_report: FullDocumentDiagnosticReport,
+    ) -> Self {
+        Self {
+            related_documents,
+            full_document_diagnostic_report,
+        }
+    }
+}
+
+/// An unchanged diagnostic report with a set of related documents.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedUnchangedDocumentDiagnosticReport {
+    /// Diagnostics of related documents. This information is useful
+    /// in programming languages where code in a file A can generate
+    /// diagnostics in a file B which A depends on. An example of
+    /// such a language is C/C++ where marco definitions in a file
+    /// a.cpp and result in errors in a header file b.hpp.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_documents: Option<HashMap<Uri, RelatedDocument>>,
+    #[serde(flatten)]
+    pub unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport,
+}
+impl RelatedUnchangedDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(
+        related_documents: Option<HashMap<Uri, RelatedDocument>>,
+        unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport,
+    ) -> Self {
+        Self {
+            related_documents,
+            unchanged_document_diagnostic_report,
+        }
+    }
+}
+
+/// A partial result for a document diagnostic report.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentDiagnosticReportPartialResult {
+    pub related_documents: HashMap<Uri, RelatedDocument>,
+}
+impl DocumentDiagnosticReportPartialResult {
+    #[must_use]
+    pub const fn new(related_documents: HashMap<Uri, RelatedDocument>) -> Self {
+        Self { related_documents }
+    }
+}
+
+/// Diagnostic options.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticOptions {
+    /// An optional identifier under which the diagnostics are
+    /// managed by the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<Arc<str>>,
+    /// Whether the language has inter file dependencies meaning that
+    /// editing code in one file can result in a different diagnostic
+    /// set in another file. Inter file dependencies are common for
+    /// most programming languages and typically uncommon for linters.
+    pub inter_file_dependencies: bool,
+    /// The server provides support for workspace diagnostics as well.
+    pub workspace_diagnostics: bool,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+
+/// A previous result id in a workspace pull request.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousResultId {
+    /// The URI for which the client knowns a
+    /// result id.
+    pub uri: Uri,
+    /// The value of the previous result id.
+    pub value: String,
+}
+impl PreviousResultId {
+    #[must_use]
+    pub const fn new(uri: Uri, value: String) -> Self {
+        Self { uri, value }
+    }
+}
+
+/// A notebook document.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocument {
+    /// The notebook document's uri.
+    pub uri: Uri,
+    /// The type of the notebook.
+    pub notebook_type: String,
+    /// The version number of this document (it will increase after each
     /// change, including undo/redo).
     pub version: i32,
+    /// Additional metadata stored with the notebook
+    /// document.
+    ///
+    /// Note: should always be an object literal (e.g. LSPObject)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<LSPObject>,
+    /// The cells of a notebook.
+    pub cells: Vec<NotebookCell>,
+}
+impl NotebookDocument {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        notebook_type: String,
+        version: i32,
+        metadata: Option<LSPObject>,
+        cells: Vec<NotebookCell>,
+    ) -> Self {
+        Self {
+            uri,
+            notebook_type,
+            version,
+            metadata,
+            cells,
+        }
+    }
+}
 
+/// An item to transfer a text document from the client to the
+/// server.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentItem {
+    /// The text document's uri.
+    pub uri: Uri,
+    /// The text document's language identifier.
+    pub language_id: LanguageKind,
+    /// The version number of this document (it will increase after each
+    /// change, including undo/redo).
+    pub version: i32,
     /// The content of the opened text document.
     pub text: String,
 }
-
 impl TextDocumentItem {
-    pub fn new(uri: Url, language_id: String, version: i32, text: String) -> TextDocumentItem {
-        TextDocumentItem {
+    #[must_use]
+    pub const fn new(uri: Uri, language_id: LanguageKind, version: i32, text: String) -> Self {
+        Self {
             uri,
             language_id,
             version,
@@ -965,169 +10399,2130 @@ impl TextDocumentItem {
     }
 }
 
-/// An identifier to denote a specific version of a text document. This information usually flows from the client to the server.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct VersionedTextDocumentIdentifier {
-    // This field was "mixed-in" from TextDocumentIdentifier
-    /// The text document's URI.
-    pub uri: Url,
-
-    /// The version number of this document.
-    ///
-    /// The version number of a document will increase after each change,
-    /// including undo/redo. The number doesn't need to be consecutive.
-    pub version: i32,
-}
-
-impl VersionedTextDocumentIdentifier {
-    pub fn new(uri: Url, version: i32) -> VersionedTextDocumentIdentifier {
-        VersionedTextDocumentIdentifier { uri, version }
-    }
-}
-
-/// An identifier which optionally denotes a specific version of a text document. This information usually flows from the server to the client
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct OptionalVersionedTextDocumentIdentifier {
-    // This field was "mixed-in" from TextDocumentIdentifier
-    /// The text document's URI.
-    pub uri: Url,
-
-    /// The version number of this document. If an optional versioned text document
-    /// identifier is sent from the server to the client and the file is not
-    /// open in the editor (the server has not received an open notification
-    /// before) the server can send `null` to indicate that the version is
-    /// known and the content on disk is the master (as specified with document
-    /// content ownership).
-    ///
-    /// The version number of a document will increase after each change,
-    /// including undo/redo. The number doesn't need to be consecutive.
-    pub version: Option<i32>,
-}
-
-impl OptionalVersionedTextDocumentIdentifier {
-    pub fn new(uri: Url, version: i32) -> OptionalVersionedTextDocumentIdentifier {
-        OptionalVersionedTextDocumentIdentifier {
-            uri,
-            version: Some(version),
-        }
-    }
-}
-
-/// A parameter literal used in requests to pass a text document and a position inside that document.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentPositionParams {
-    // !!!!!! Note:
-    // In the spec ReferenceParams extends TextDocumentPositionParams
-    // This modelled by "mixing-in" TextDocumentPositionParams in ReferenceParams,
-    // so any changes to this type must be effected in sub-type as well.
-    /// The text document.
-    pub text_document: TextDocumentIdentifier,
-
-    /// The position inside the text document.
-    pub position: Position,
-}
-
-impl TextDocumentPositionParams {
-    pub fn new(
-        text_document: TextDocumentIdentifier,
-        position: Position,
-    ) -> TextDocumentPositionParams {
-        TextDocumentPositionParams {
-            text_document,
-            position,
-        }
-    }
-}
-
-/// A document filter denotes a document through properties like language, schema or pattern.
-/// Examples are a filter that applies to TypeScript files on disk or a filter the applies to JSON
-/// files with name package.json:
+/// Options specific to a notebook plus its cells
+/// to be synced to the server.
 ///
-/// { language: 'typescript', scheme: 'file' }
-/// { language: 'json', pattern: '**/package.json' }
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct DocumentFilter {
-    /// A language id, like `typescript`.
+/// If a selector provides a notebook document
+/// filter but no cell selector all cells of a
+/// matching notebook document will be synced.
+///
+/// If a selector provides no notebook document
+/// filter but only a cell selector all notebook
+/// document that contain at least one matching
+/// cell will be synced.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentSyncOptions {
+    /// The notebooks to be synced
+    pub notebook_selector: Vec<NotebookSelector>,
+    /// Whether save notification should be forwarded to
+    /// the server. Will only be honored if mode === `notebook`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-
-    /// A Uri [scheme](#Uri.scheme), like `file` or `untitled`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scheme: Option<String>,
-
-    /// A glob pattern, like `*.{ts,js}`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pattern: Option<String>,
+    pub save: Option<bool>,
+}
+impl NotebookDocumentSyncOptions {
+    #[must_use]
+    pub const fn new(notebook_selector: Vec<NotebookSelector>, save: Option<bool>) -> Self {
+        Self {
+            notebook_selector,
+            save,
+        }
+    }
 }
 
-/// A document selector is the combination of one or many document filters.
-pub type DocumentSelector = Vec<DocumentFilter>;
-
-// ========================= Actual Protocol =========================
-
-#[derive(Debug, PartialEq, Clone, Deserialize, Serialize, Default)]
+/// A versioned notebook document identifier.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct InitializeParams {
-    /// The process Id of the parent process that started
-    /// the server. Is null if the process has not been started by another process.
-    /// If the parent process is not alive then the server should exit (see exit notification) its process.
-    pub process_id: Option<u32>,
+pub struct VersionedNotebookDocumentIdentifier {
+    /// The version number of this notebook document.
+    pub version: i32,
+    /// The notebook document's uri.
+    pub uri: Uri,
+}
+impl VersionedNotebookDocumentIdentifier {
+    #[must_use]
+    pub const fn new(version: i32, uri: Uri) -> Self {
+        Self { version, uri }
+    }
+}
 
-    /// The rootPath of the workspace. Is null
-    /// if no folder is open.
+/// A change event for a notebook document.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentChangeEvent {
+    /// The changed meta data if any.
+    ///
+    /// Note: should always be an object literal (e.g. LSPObject)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[deprecated(note = "Use `root_uri` instead when possible")]
-    pub root_path: Option<String>,
-
-    /// The rootUri of the workspace. Is null if no
-    /// folder is open. If both `rootPath` and `rootUri` are set
-    /// `rootUri` wins.
-    #[serde(default)]
-    #[deprecated(note = "Use `workspace_folders` instead when possible")]
-    pub root_uri: Option<Url>,
-
-    /// User provided initialization options.
+    pub metadata: Option<LSPObject>,
+    /// Changes to cells
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub initialization_options: Option<Value>,
+    pub cells: Option<NotebookDocumentCellChanges>,
+}
+impl NotebookDocumentChangeEvent {
+    #[must_use]
+    pub const fn new(
+        metadata: Option<LSPObject>,
+        cells: Option<NotebookDocumentCellChanges>,
+    ) -> Self {
+        Self { metadata, cells }
+    }
+}
 
-    /// The capabilities provided by the client (editor or tool)
-    pub capabilities: ClientCapabilities,
+/// A literal to identify a notebook document in the client.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentIdentifier {
+    /// The notebook document's uri.
+    pub uri: Uri,
+}
+impl NotebookDocumentIdentifier {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
 
-    /// The initial trace setting. If omitted trace is disabled ('off').
-    #[serde(default)]
+/// Provides information about the context in which an inline completion was requested.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionContext {
+    /// Describes how the inline completion was triggered.
+    pub trigger_kind: InlineCompletionTriggerKind,
+    /// Provides information about the currently selected item in the autocomplete widget if it is visible.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trace: Option<TraceValue>,
+    pub selected_completion_info: Option<SelectedCompletionInfo>,
+}
+impl InlineCompletionContext {
+    #[must_use]
+    pub const fn new(
+        trigger_kind: InlineCompletionTriggerKind,
+        selected_completion_info: Option<SelectedCompletionInfo>,
+    ) -> Self {
+        Self {
+            trigger_kind,
+            selected_completion_info,
+        }
+    }
+}
 
+/// A string value used as a snippet is a template which allows to insert text
+/// and to control the editor cursor when insertion happens.
+///
+/// A snippet can define tab stops and placeholders with `$1`, `$2`
+/// and `${3:foo}`. `$0` defines the final tab stop, it defaults to
+/// the end of the snippet. Variables are defined with `$name` and
+/// `${name:default value}`.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(try_from = "ShadowStringValue", into = "ShadowStringValue")]
+pub struct StringValue {
+    /// The snippet string.
+    pub value: String,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowStringValue {
+    /// The snippet string.
+    pub value: String,
+    pub kind: String,
+}
+impl TryFrom<ShadowStringValue> for StringValue {
+    type Error = String;
+    fn try_from(shadow: ShadowStringValue) -> Result<Self, Self::Error> {
+        if shadow.kind != "snippet" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            value: shadow.value,
+        })
+    }
+}
+impl From<StringValue> for ShadowStringValue {
+    fn from(original: StringValue) -> Self {
+        Self {
+            value: original.value,
+            kind: "snippet".to_string(),
+        }
+    }
+}
+impl StringValue {
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self { value }
+    }
+}
+
+/// Inline completion options used during static registration.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl InlineCompletionOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Text document content provider options.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentOptions {
+    /// The schemes for which the server provides content.
+    pub schemes: Vec<String>,
+}
+impl TextDocumentContentOptions {
+    #[must_use]
+    pub const fn new(schemes: Vec<String>) -> Self {
+        Self { schemes }
+    }
+}
+
+/// General parameters to register for a notification or to register a provider.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Registration {
+    /// The id used to register the request. The id can be used to deregister
+    /// the request again.
+    pub id: String,
+    /// The method / capability to register for.
+    pub method: String,
+    /// Options necessary for the registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register_options: Option<LSPAny>,
+}
+impl Registration {
+    #[must_use]
+    pub const fn new(id: String, method: String, register_options: Option<LSPAny>) -> Self {
+        Self {
+            id,
+            method,
+            register_options,
+        }
+    }
+}
+
+/// General parameters to unregister a request or notification.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Unregistration {
+    /// The id used to unregister the request or notification. Usually an id
+    /// provided during the register request.
+    pub id: String,
+    /// The method to unregister for.
+    pub method: String,
+}
+impl Unregistration {
+    #[must_use]
+    pub const fn new(id: String, method: String) -> Self {
+        Self { id, method }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFoldersInitializeParams {
     /// The workspace folders configured in the client when the server starts.
+    ///
     /// This property is only available if the client supports workspace folders.
     /// It can be `null` if the client supports workspace folders but none are
     /// configured.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_folders: Option<Vec<WorkspaceFolder>>,
-
-    /// Information about the client.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_info: Option<ClientInfo>,
-
-    /// The locale the client is currently showing the user interface
-    /// in. This must not necessarily be the locale of the operating
-    /// system.
     ///
-    /// Uses IETF language tags as the value's syntax
-    /// (See <https://en.wikipedia.org/wiki/IETF_language_tag>)
+    /// @since 3.6.0
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_folders: Option<WorkspaceFolders>,
+}
+impl WorkspaceFoldersInitializeParams {
+    #[must_use]
+    pub const fn new(workspace_folders: Option<WorkspaceFolders>) -> Self {
+        Self { workspace_folders }
+    }
+}
+
+/// Defines the capabilities provided by a language
+/// server.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    /// The position encoding the server picked from the encodings offered
+    /// by the client via the client capability `general.positionEncodings`.
+    ///
+    /// If the client didn't provide any position encodings the only valid
+    /// value that a server can return is 'utf-16'.
+    ///
+    /// If omitted it defaults to 'utf-16'.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_encoding: Option<PositionEncodingKind>,
+    /// Defines how text documents are synced. Is either a detailed structure
+    /// defining each notification or for backwards compatibility the
+    /// TextDocumentSyncKind number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_document_sync: Option<TextDocumentSync>,
+    /// Defines how notebook documents are synced.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook_document_sync: Option<NotebookDocumentSync>,
+    /// The server provides completion support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_provider: Option<CompletionOptions>,
+    /// The server provides hover support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hover_provider: Option<HoverProvider>,
+    /// The server provides signature help support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_help_provider: Option<SignatureHelpOptions>,
+    /// The server provides Goto Declaration support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration_provider: Option<DeclarationProvider>,
+    /// The server provides goto definition support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition_provider: Option<DefinitionProvider>,
+    /// The server provides Goto Type Definition support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_definition_provider: Option<TypeDefinitionProvider>,
+    /// The server provides Goto Implementation support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementation_provider: Option<ImplementationProvider>,
+    /// The server provides find references support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references_provider: Option<ReferencesProvider>,
+    /// The server provides document highlight support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_highlight_provider: Option<DocumentHighlightProvider>,
+    /// The server provides document symbol support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_symbol_provider: Option<DocumentSymbolProvider>,
+    /// The server provides code actions. CodeActionOptions may only be
+    /// specified if the client states that it supports
+    /// `codeActionLiteralSupport` in its initial `initialize` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_action_provider: Option<CodeActionProvider>,
+    /// The server provides code lens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_lens_provider: Option<CodeLensOptions>,
+    /// The server provides document link support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_link_provider: Option<DocumentLinkOptions>,
+    /// The server provides color provider support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_provider: Option<ColorProvider>,
+    /// The server provides workspace symbol support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_symbol_provider: Option<WorkspaceSymbolProvider>,
+    /// The server provides document formatting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_formatting_provider: Option<DocumentFormattingProvider>,
+    /// The server provides document range formatting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_range_formatting_provider: Option<DocumentRangeFormattingProvider>,
+    /// The server provides document formatting on typing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_on_type_formatting_provider: Option<DocumentOnTypeFormattingOptions>,
+    /// The server provides rename support. RenameOptions may only be
+    /// specified if the client states that it supports
+    /// `prepareSupport` in its initial `initialize` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename_provider: Option<RenameProvider>,
+    /// The server provides folding provider support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folding_range_provider: Option<FoldingRangeProvider>,
+    /// The server provides selection range support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_range_provider: Option<SelectionRangeProvider>,
+    /// The server provides execute command support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_command_provider: Option<ExecuteCommandOptions>,
+    /// The server provides call hierarchy support.
     ///
     /// @since 3.16.0
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub locale: Option<String>,
-
-    /// The LSP server may report about initialization progress to the client
-    /// by using the following work done token if it was passed by the client.
-    #[serde(flatten)]
-    pub work_done_progress_params: WorkDoneProgressParams,
+    pub call_hierarchy_provider: Option<CallHierarchyProvider>,
+    /// The server provides linked editing range support.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_editing_range_provider: Option<LinkedEditingRangeProvider>,
+    /// The server provides semantic tokens support.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_tokens_provider: Option<SemanticTokensProvider>,
+    /// The server provides moniker support.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moniker_provider: Option<MonikerProvider>,
+    /// The server provides type hierarchy support.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_hierarchy_provider: Option<TypeHierarchyProvider>,
+    /// The server provides inline values.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_value_provider: Option<InlineValueProvider>,
+    /// The server provides inlay hints.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inlay_hint_provider: Option<InlayHintProvider>,
+    /// The server has support for pull model diagnostics.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic_provider: Option<DiagnosticProvider>,
+    /// Inline completion options used during static registration.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_completion_provider: Option<InlineCompletionProvider>,
+    /// Workspace specific server capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceOptions>,
+    /// Experimental server capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<LSPAny>,
+}
+impl ServerCapabilities {
+    #[must_use]
+    pub const fn new(
+        position_encoding: Option<PositionEncodingKind>,
+        text_document_sync: Option<TextDocumentSync>,
+        notebook_document_sync: Option<NotebookDocumentSync>,
+        completion_provider: Option<CompletionOptions>,
+        hover_provider: Option<HoverProvider>,
+        signature_help_provider: Option<SignatureHelpOptions>,
+        declaration_provider: Option<DeclarationProvider>,
+        definition_provider: Option<DefinitionProvider>,
+        type_definition_provider: Option<TypeDefinitionProvider>,
+        implementation_provider: Option<ImplementationProvider>,
+        references_provider: Option<ReferencesProvider>,
+        document_highlight_provider: Option<DocumentHighlightProvider>,
+        document_symbol_provider: Option<DocumentSymbolProvider>,
+        code_action_provider: Option<CodeActionProvider>,
+        code_lens_provider: Option<CodeLensOptions>,
+        document_link_provider: Option<DocumentLinkOptions>,
+        color_provider: Option<ColorProvider>,
+        workspace_symbol_provider: Option<WorkspaceSymbolProvider>,
+        document_formatting_provider: Option<DocumentFormattingProvider>,
+        document_range_formatting_provider: Option<DocumentRangeFormattingProvider>,
+        document_on_type_formatting_provider: Option<DocumentOnTypeFormattingOptions>,
+        rename_provider: Option<RenameProvider>,
+        folding_range_provider: Option<FoldingRangeProvider>,
+        selection_range_provider: Option<SelectionRangeProvider>,
+        execute_command_provider: Option<ExecuteCommandOptions>,
+        call_hierarchy_provider: Option<CallHierarchyProvider>,
+        linked_editing_range_provider: Option<LinkedEditingRangeProvider>,
+        semantic_tokens_provider: Option<SemanticTokensProvider>,
+        moniker_provider: Option<MonikerProvider>,
+        type_hierarchy_provider: Option<TypeHierarchyProvider>,
+        inline_value_provider: Option<InlineValueProvider>,
+        inlay_hint_provider: Option<InlayHintProvider>,
+        diagnostic_provider: Option<DiagnosticProvider>,
+        inline_completion_provider: Option<InlineCompletionProvider>,
+        workspace: Option<WorkspaceOptions>,
+        experimental: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            position_encoding,
+            text_document_sync,
+            notebook_document_sync,
+            completion_provider,
+            hover_provider,
+            signature_help_provider,
+            declaration_provider,
+            definition_provider,
+            type_definition_provider,
+            implementation_provider,
+            references_provider,
+            document_highlight_provider,
+            document_symbol_provider,
+            code_action_provider,
+            code_lens_provider,
+            document_link_provider,
+            color_provider,
+            workspace_symbol_provider,
+            document_formatting_provider,
+            document_range_formatting_provider,
+            document_on_type_formatting_provider,
+            rename_provider,
+            folding_range_provider,
+            selection_range_provider,
+            execute_command_provider,
+            call_hierarchy_provider,
+            linked_editing_range_provider,
+            semantic_tokens_provider,
+            moniker_provider,
+            type_hierarchy_provider,
+            inline_value_provider,
+            inlay_hint_provider,
+            diagnostic_provider,
+            inline_completion_provider,
+            workspace,
+            experimental,
+        }
+    }
 }
 
-#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
+/// Information about the server
+///
+/// @since 3.15.0
+/// @since 3.18.0 ServerInfo type name added.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    /// The name of the server as defined by the server.
+    pub name: String,
+    /// The server's version as defined by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+impl ServerInfo {
+    #[must_use]
+    pub const fn new(name: String, version: Option<String>) -> Self {
+        Self { name, version }
+    }
+}
+
+/// A text document identifier to denote a specific version of a text document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionedTextDocumentIdentifier {
+    /// The version number of this document.
+    pub version: i32,
+    #[serde(flatten)]
+    pub text_document_identifier: TextDocumentIdentifier,
+}
+impl VersionedTextDocumentIdentifier {
+    #[must_use]
+    pub const fn new(version: i32, text_document_identifier: TextDocumentIdentifier) -> Self {
+        Self {
+            version,
+            text_document_identifier,
+        }
+    }
+}
+
+/// Save options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveOptions {
+    /// The client is supposed to include the content on save.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_text: Option<bool>,
+}
+impl SaveOptions {
+    #[must_use]
+    pub const fn new(include_text: Option<bool>) -> Self {
+        Self { include_text }
+    }
+}
+
+/// An event describing a file change.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEvent {
+    /// The file's uri.
+    pub uri: Uri,
+    /// The change type.
+    #[serde(rename = "type")]
+    pub kind: FileChangeType,
+}
+impl FileEvent {
+    #[must_use]
+    pub const fn new(uri: Uri, kind: FileChangeType) -> Self {
+        Self { uri, kind }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSystemWatcher {
+    /// The glob pattern to watch. See [glob pattern][GlobPattern] for more detail.
+    ///
+    /// @since 3.17.0 support for relative patterns.
+    pub glob_pattern: GlobPattern,
+    /// The kind of events of interest. If omitted it defaults
+    /// to WatchKind.Create | WatchKind.Change | WatchKind.Delete
+    /// which is 7.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WatchKind>,
+}
+impl FileSystemWatcher {
+    #[must_use]
+    pub const fn new(glob_pattern: GlobPattern, kind: Option<WatchKind>) -> Self {
+        Self { glob_pattern, kind }
+    }
+}
+
+/// Represents a diagnostic, such as a compiler error or warning. Diagnostic objects
+/// are only valid in the scope of a resource.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostic {
+    /// The range at which the message applies
+    pub range: Range,
+    /// The diagnostic's severity. To avoid interpretation mismatches when a
+    /// server is used with different clients it is highly recommended that servers
+    /// always provide a severity value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<DiagnosticSeverity>,
+    /// The diagnostic's code, which usually appear in the user interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<Code>,
+    /// An optional property to describe the error code.
+    /// Requires the code field (above) to be present/not null.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_description: Option<CodeDescription>,
+    /// A human-readable string describing the source of this
+    /// diagnostic, e.g. 'typescript' or 'super lint'. It usually
+    /// appears in the user interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The diagnostic's message. It usually appears in the user interface.
+    ///
+    /// @since 3.18.0 - support for MarkupContent. This is guarded by the client
+    /// capability `textDocument.diagnostic.markupMessageSupport`.
+    pub message: Message,
+    /// Additional metadata about the diagnostic.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<DiagnosticTag>>,
+    /// An array of related diagnostic information, e.g. when symbol-names within
+    /// a scope collide all definitions can be marked via this property.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_information: Option<Vec<DiagnosticRelatedInformation>>,
+    /// A data entry field that is preserved between a `textDocument/publishDiagnostics`
+    /// notification and `textDocument/codeAction` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl Diagnostic {
+    #[must_use]
+    pub const fn new(
+        range: Range,
+        severity: Option<DiagnosticSeverity>,
+        code: Option<Code>,
+        code_description: Option<CodeDescription>,
+        source: Option<String>,
+        message: Message,
+        tags: Option<Vec<DiagnosticTag>>,
+        related_information: Option<Vec<DiagnosticRelatedInformation>>,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            range,
+            severity,
+            code,
+            code_description,
+            source,
+            message,
+            tags,
+            related_information,
+            data,
+        }
+    }
+}
+
+/// Contains additional information about the context in which a completion request is triggered.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionContext {
+    /// How the completion was triggered.
+    pub trigger_kind: CompletionTriggerKind,
+    /// The trigger character (a single character) that has trigger code complete.
+    /// Is undefined if `triggerKind !== CompletionTriggerKind.TriggerCharacter`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_character: Option<String>,
+}
+impl CompletionContext {
+    #[must_use]
+    pub const fn new(
+        trigger_kind: CompletionTriggerKind,
+        trigger_character: Option<String>,
+    ) -> Self {
+        Self {
+            trigger_kind,
+            trigger_character,
+        }
+    }
+}
+
+/// Additional details for a completion item label.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItemLabelDetails {
+    /// An optional string which is rendered less prominently directly after [label][`CompletionItem::label`],
+    /// without any spacing. Should be used for function signatures and type annotations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// An optional string which is rendered less prominently after [`CompletionItem::detail`]. Should be used
+    /// for fully qualified names and file paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+impl CompletionItemLabelDetails {
+    #[must_use]
+    pub const fn new(detail: Option<String>, description: Option<String>) -> Self {
+        Self {
+            detail,
+            description,
+        }
+    }
+}
+
+/// A special text edit to provide an insert and a replace operation.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InsertReplaceEdit {
+    /// The string to be inserted.
+    pub new_text: String,
+    /// The range if the insert is requested
+    pub insert: Range,
+    /// The range if the replace is requested.
+    pub replace: Range,
+}
+impl InsertReplaceEdit {
+    #[must_use]
+    pub const fn new(new_text: String, insert: Range, replace: Range) -> Self {
+        Self {
+            new_text,
+            insert,
+            replace,
+        }
+    }
+}
+
+/// In many cases the items of an actual completion result share the same
+/// value for properties like `commitCharacters` or the range of a text
+/// edit. A completion list can therefore define item defaults which will
+/// be used if a completion item itself doesn't specify the value.
+///
+/// If a completion list specifies a default value and a completion item
+/// also specifies a corresponding value, the rules for combining these are
+/// defined by `applyKinds` (if the client supports it), defaulting to
+/// ApplyKind.Replace.
+///
+/// Servers are only allowed to return default values if the client
+/// signals support for this via the `completionList.itemDefaults`
+/// capability.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItemDefaults {
+    /// A default commit character set.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_characters: Option<Vec<String>>,
+    /// A default edit range.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_range: Option<EditRange>,
+    /// A default insert text format.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_format: Option<InsertTextFormat>,
+    /// A default insert text mode.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_mode: Option<InsertTextMode>,
+    /// A default data value.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LSPAny>,
+}
+impl CompletionItemDefaults {
+    #[must_use]
+    pub const fn new(
+        commit_characters: Option<Vec<String>>,
+        edit_range: Option<EditRange>,
+        insert_text_format: Option<InsertTextFormat>,
+        insert_text_mode: Option<InsertTextMode>,
+        data: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            commit_characters,
+            edit_range,
+            insert_text_format,
+            insert_text_mode,
+            data,
+        }
+    }
+}
+
+/// Specifies how fields from a completion item should be combined with those
+/// from `completionList.itemDefaults`.
+///
+/// If unspecified, all fields will be treated as ApplyKind.Replace.
+///
+/// If a field's value is ApplyKind.Replace, the value from a completion item (if
+/// provided and not `null`) will always be used instead of the value from
+/// `completionItem.itemDefaults`.
+///
+/// If a field's value is ApplyKind.Merge, the values will be merged using the rules
+/// defined against each field below.
+///
+/// Servers are only allowed to return `applyKind` if the client
+/// signals support for this via the `completionList.applyKindSupport`
+/// capability.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItemApplyKinds {
+    /// Specifies whether commitCharacters on a completion will replace or be
+    /// merged with those in `completionList.itemDefaults.commitCharacters`.
+    ///
+    /// If ApplyKind.Replace, the commit characters from the completion item will
+    /// always be used unless not provided, in which case those from
+    /// `completionList.itemDefaults.commitCharacters` will be used. An
+    /// empty list can be used if a completion item does not have any commit
+    /// characters and also should not use those from
+    /// `completionList.itemDefaults.commitCharacters`.
+    ///
+    /// If ApplyKind.Merge the commitCharacters for the completion will be the
+    /// union of all values in both `completionList.itemDefaults.commitCharacters`
+    /// and the completion's own `commitCharacters`.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_characters: Option<ApplyKind>,
+    /// Specifies whether the `data` field on a completion will replace or
+    /// be merged with data from `completionList.itemDefaults.data`.
+    ///
+    /// If ApplyKind.Replace, the data from the completion item will be used if
+    /// provided (and not `null`), otherwise
+    /// `completionList.itemDefaults.data` will be used. An empty object can
+    /// be used if a completion item does not have any data but also should
+    /// not use the value from `completionList.itemDefaults.data`.
+    ///
+    /// If ApplyKind.Merge, a shallow merge will be performed between
+    /// `completionList.itemDefaults.data` and the completion's own data
+    /// using the following rules:
+    ///
+    /// - If a completion's `data` field is not provided (or `null`), the
+    ///   entire `data` field from `completionList.itemDefaults.data` will be
+    ///   used as-is.
+    /// - If a completion's `data` field is provided, each field will
+    ///   overwrite the field of the same name in
+    ///   `completionList.itemDefaults.data` but no merging of nested fields
+    ///   within that value will occur.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<ApplyKind>,
+}
+impl CompletionItemApplyKinds {
+    #[must_use]
+    pub const fn new(commit_characters: Option<ApplyKind>, data: Option<ApplyKind>) -> Self {
+        Self {
+            commit_characters,
+            data,
+        }
+    }
+}
+
+/// Completion options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionOptions {
+    /// Most tools trigger completion request automatically without explicitly requesting
+    /// it using a keyboard shortcut (e.g. Ctrl+Space). Typically they do so when the user
+    /// starts to type an identifier. For example if the user types `c` in a JavaScript file
+    /// code complete will automatically pop up present `console` besides others as a
+    /// completion item. Characters that make up identifiers don't need to be listed here.
+    ///
+    /// If code complete should automatically be trigger on characters not being valid inside
+    /// an identifier (for example `.` in JavaScript) list them in `triggerCharacters`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_characters: Option<Vec<String>>,
+    /// The list of all possible characters that commit a completion. This field can be used
+    /// if clients don't support individual commit characters per completion item. See
+    /// `ClientCapabilities.textDocument.completion.completionItem.commitCharactersSupport`
+    ///
+    /// If a server provides both `allCommitCharacters` and commit characters on an individual
+    /// completion item the ones on the completion item win.
+    ///
+    /// @since 3.2.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_commit_characters: Option<Vec<String>>,
+    /// The server provides support to resolve additional
+    /// information for a completion item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    /// The server supports the following `CompletionItem` specific
+    /// capabilities.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_item: Option<ServerCompletionItemOptions>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl CompletionOptions {
+    #[must_use]
+    pub const fn new(
+        trigger_characters: Option<Vec<String>>,
+        all_commit_characters: Option<Vec<String>>,
+        resolve_provider: Option<bool>,
+        completion_item: Option<ServerCompletionItemOptions>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            trigger_characters,
+            all_commit_characters,
+            resolve_provider,
+            completion_item,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Hover options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl HoverOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Additional information about the context in which a signature help request was triggered.
+///
+/// @since 3.15.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpContext {
+    /// Action that caused signature help to be triggered.
+    pub trigger_kind: SignatureHelpTriggerKind,
+    /// Character that caused signature help to be triggered.
+    ///
+    /// This is undefined when `triggerKind !== SignatureHelpTriggerKind.TriggerCharacter`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_character: Option<String>,
+    /// `true` if signature help was already showing when it was triggered.
+    ///
+    /// Retriggers occurs when the signature help is already active and can be caused by actions such as
+    /// typing a trigger character, a cursor move, or document content changes.
+    pub is_retrigger: bool,
+    /// The currently active `SignatureHelp`.
+    ///
+    /// The `activeSignatureHelp` has its `SignatureHelp.activeSignature` field updated based on
+    /// the user navigating through available signatures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_signature_help: Option<SignatureHelp>,
+}
+impl SignatureHelpContext {
+    #[must_use]
+    pub const fn new(
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<String>,
+        is_retrigger: bool,
+        active_signature_help: Option<SignatureHelp>,
+    ) -> Self {
+        Self {
+            trigger_kind,
+            trigger_character,
+            is_retrigger,
+            active_signature_help,
+        }
+    }
+}
+
+/// Represents the signature of something callable. A signature
+/// can have a label, like a function-name, a doc-comment, and
+/// a set of parameters.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureInformation {
+    /// The label of this signature. Will be shown in
+    /// the UI.
+    pub label: String,
+    /// The human-readable doc-comment of this signature. Will be shown
+    /// in the UI but can be omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Documentation>,
+    /// The parameters of this signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Vec<ParameterInformation>>,
+    /// The index of the active parameter.
+    ///
+    /// If `null`, no parameter of the signature is active (for example a named
+    /// argument that does not match any declared parameters). This is only valid
+    /// if the client specifies the client capability
+    /// `textDocument.signatureHelp.noActiveParameterSupport === true`
+    ///
+    /// If provided (or `null`), this is used in place of
+    /// `SignatureHelp.activeParameter`.
+    ///
+    /// @since 3.16.0
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_parameter: Option<ActiveParameter>,
+}
+impl SignatureInformation {
+    #[must_use]
+    pub const fn new(
+        label: String,
+        documentation: Option<Documentation>,
+        parameters: Option<Vec<ParameterInformation>>,
+        active_parameter: Option<ActiveParameter>,
+    ) -> Self {
+        Self {
+            label,
+            documentation,
+            parameters,
+            active_parameter,
+        }
+    }
+}
+
+/// Server Capabilities for a [`SignatureHelpRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpOptions {
+    /// List of characters that trigger signature help automatically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_characters: Option<Vec<String>>,
+    /// List of characters that re-trigger signature help.
+    ///
+    /// These trigger characters are only active when signature help is already showing. All trigger characters
+    /// are also counted as re-trigger characters.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrigger_characters: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl SignatureHelpOptions {
+    #[must_use]
+    pub const fn new(
+        trigger_characters: Option<Vec<String>>,
+        retrigger_characters: Option<Vec<String>>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            trigger_characters,
+            retrigger_characters,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Server Capabilities for a [`DefinitionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DefinitionOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Value-object that contains additional information when
+/// requesting references.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceContext {
+    /// Include the declaration of the current symbol.
+    pub include_declaration: bool,
+}
+impl ReferenceContext {
+    #[must_use]
+    pub const fn new(include_declaration: bool) -> Self {
+        Self {
+            include_declaration,
+        }
+    }
+}
+
+/// Reference options.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl ReferenceOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Provider options for a [`DocumentHighlightRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlightOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentHighlightOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// A base for all symbol information.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseSymbolInformation {
+    /// The name of this symbol.
+    pub name: String,
+    /// The kind of this symbol.
+    pub kind: SymbolKind,
+    /// Tags for this symbol.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<SymbolTag>>,
+    /// The name of the symbol containing this symbol. This information is for
+    /// user interface purposes (e.g. to render a qualifier in the user interface
+    /// if necessary). It can't be used to re-infer a hierarchy for the document
+    /// symbols.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+}
+impl BaseSymbolInformation {
+    #[must_use]
+    pub const fn new(
+        name: String,
+        kind: SymbolKind,
+        tags: Option<Vec<SymbolTag>>,
+        container_name: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            kind,
+            tags,
+            container_name,
+        }
+    }
+}
+
+/// Provider options for a [`DocumentSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbolOptions {
+    /// A human-readable string that is shown when multiple outlines trees
+    /// are shown for the same document.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentSymbolOptions {
+    #[must_use]
+    pub const fn new(
+        label: Option<String>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            label,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Contains additional diagnostic information about the context in which
+/// a [code action][`CodeActionProvider::provideCodeActions`] is run.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionContext {
+    /// An array of diagnostics known on the client side overlapping the range provided to the
+    /// `textDocument/codeAction` request. They are provided so that the server knows which
+    /// errors are currently presented to the user for the given range. There is no guarantee
+    /// that these accurately reflect the error state of the resource. The primary parameter
+    /// to compute code actions is the provided range.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Requested kind of actions to return.
+    ///
+    /// Actions not of this kind are filtered out by the client before being shown. So servers
+    /// can omit computing them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<CodeActionKind>>,
+    /// The reason why code actions were requested.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<CodeActionTriggerKind>,
+}
+impl CodeActionContext {
+    #[must_use]
+    pub const fn new(
+        diagnostics: Vec<Diagnostic>,
+        only: Option<Vec<CodeActionKind>>,
+        trigger_kind: Option<CodeActionTriggerKind>,
+    ) -> Self {
+        Self {
+            diagnostics,
+            only,
+            trigger_kind,
+        }
+    }
+}
+
+/// Captures why the code action is currently disabled.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionDisabled {
+    /// Human readable description of why the code action is currently disabled.
+    ///
+    /// This is displayed in the code actions UI.
+    pub reason: String,
+}
+impl CodeActionDisabled {
+    #[must_use]
+    pub const fn new(reason: String) -> Self {
+        Self { reason }
+    }
+}
+
+/// Provider options for a [`CodeActionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionOptions {
+    /// CodeActionKinds that this server may return.
+    ///
+    /// The list of kinds may be generic, such as `CodeActionKind.Refactor`, or the server
+    /// may list out every specific kind they provide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_action_kinds: Option<Vec<CodeActionKind>>,
+    /// Static documentation for a class of code actions.
+    ///
+    /// Documentation from the provider should be shown in the code actions menu if either:
+    ///
+    /// - Code actions of `kind` are requested by the editor. In this case, the editor will show the documentation that
+    ///   most closely matches the requested code action kind. For example, if a provider has documentation for
+    ///   both `Refactor` and `RefactorExtract`, when the user requests code actions for `RefactorExtract`,
+    ///   the editor will use the documentation for `RefactorExtract` instead of the documentation for `Refactor`.
+    ///
+    /// - Any code actions of `kind` are returned by the provider.
+    ///
+    /// At most one documentation entry should be shown per provider.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Vec<CodeActionKindDocumentation>>,
+    /// The server provides support to resolve additional
+    /// information for a code action.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl CodeActionOptions {
+    #[must_use]
+    pub const fn new(
+        code_action_kinds: Option<Vec<CodeActionKind>>,
+        documentation: Option<Vec<CodeActionKindDocumentation>>,
+        resolve_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            code_action_kinds,
+            documentation,
+            resolve_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Location with only uri and does not include range.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationUriOnly {
+    pub uri: Uri,
+}
+impl LocationUriOnly {
+    #[must_use]
+    pub const fn new(uri: Uri) -> Self {
+        Self { uri }
+    }
+}
+
+/// Server capabilities for a [`WorkspaceSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbolOptions {
+    /// The server provides support to resolve additional
+    /// information for a workspace symbol.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl WorkspaceSymbolOptions {
+    #[must_use]
+    pub const fn new(
+        resolve_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            resolve_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Code Lens provider options of a [`CodeLensRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLensOptions {
+    /// Code lens has a resolve provider as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl CodeLensOptions {
+    #[must_use]
+    pub const fn new(
+        resolve_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            resolve_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Provider options for a [`DocumentLinkRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLinkOptions {
+    /// Document links have a resolve provider as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentLinkOptions {
+    #[must_use]
+    pub const fn new(
+        resolve_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            resolve_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Value-object describing what options formatting should use.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattingOptions {
+    /// Size of a tab in spaces.
+    pub tab_size: u32,
+    /// Prefer spaces over tabs.
+    pub insert_spaces: bool,
+    /// Trim trailing whitespace on a line.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    /// Insert a newline character at the end of the file if one does not exist.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    /// Trim all newlines after the final newline at the end of the file.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+    /// Signature for further properties.
+    #[serde(flatten)]
+    pub properties: HashMap<String, FormattingProperty>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize, Hash)]
+#[serde(untagged)]
+pub enum FormattingProperty {
+    Bool(bool),
+    Number(i32),
+    String(String),
+}
+
+/// Provider options for a [`DocumentFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingOptions {
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentFormattingOptions {
+    #[must_use]
+    pub const fn new(work_done_progress_options: WorkDoneProgressOptions) -> Self {
+        Self {
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Provider options for a [`DocumentRangeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangeFormattingOptions {
+    /// Whether the server supports formatting multiple ranges at once.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranges_support: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl DocumentRangeFormattingOptions {
+    #[must_use]
+    pub const fn new(
+        ranges_support: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            ranges_support,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Provider options for a [`DocumentOnTypeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentOnTypeFormattingOptions {
+    /// A character on which formatting should be triggered, like `{`.
+    pub first_trigger_character: String,
+    /// More trigger characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more_trigger_character: Option<Vec<String>>,
+}
+impl DocumentOnTypeFormattingOptions {
+    #[must_use]
+    pub const fn new(
+        first_trigger_character: String,
+        more_trigger_character: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            first_trigger_character,
+            more_trigger_character,
+        }
+    }
+}
+
+/// Provider options for a [`RenameRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameOptions {
+    /// Renames should be checked and tested before being executed.
+    ///
+    /// @since version 3.12.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_provider: Option<bool>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl RenameOptions {
+    #[must_use]
+    pub const fn new(
+        prepare_provider: Option<bool>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            prepare_provider,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareRenamePlaceholder {
+    pub range: Range,
+    pub placeholder: String,
+}
+impl PrepareRenamePlaceholder {
+    #[must_use]
+    pub const fn new(range: Range, placeholder: String) -> Self {
+        Self { range, placeholder }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareRenameDefaultBehavior {
+    pub default_behavior: bool,
+}
+impl PrepareRenameDefaultBehavior {
+    #[must_use]
+    pub const fn new(default_behavior: bool) -> Self {
+        Self { default_behavior }
+    }
+}
+
+/// The server capabilities of a [`ExecuteCommandRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteCommandOptions {
+    /// The commands to be executed on the server
+    pub commands: Vec<String>,
+    #[serde(flatten)]
+    pub work_done_progress_options: WorkDoneProgressOptions,
+}
+impl ExecuteCommandOptions {
+    #[must_use]
+    pub const fn new(
+        commands: Vec<String>,
+        work_done_progress_options: WorkDoneProgressOptions,
+    ) -> Self {
+        Self {
+            commands,
+            work_done_progress_options,
+        }
+    }
+}
+
+/// Additional data about a workspace edit.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceEditMetadata {
+    /// Signal to the editor that this edit is a refactoring.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_refactoring: Option<bool>,
+}
+impl WorkspaceEditMetadata {
+    #[must_use]
+    pub const fn new(is_refactoring: Option<bool>) -> Self {
+        Self { is_refactoring }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDoneProgressOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_done_progress: Option<bool>,
+}
+impl WorkDoneProgressOptions {
+    #[must_use]
+    pub const fn new(work_done_progress: Option<bool>) -> Self {
+        Self { work_done_progress }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensLegend {
+    /// The token types a server uses.
+    pub token_types: Vec<String>,
+    /// The token modifiers a server uses.
+    pub token_modifiers: Vec<String>,
+}
+impl SemanticTokensLegend {
+    #[must_use]
+    pub const fn new(token_types: Vec<String>, token_modifiers: Vec<String>) -> Self {
+        Self {
+            token_types,
+            token_modifiers,
+        }
+    }
+}
+
+/// Semantic tokens options to support deltas for full documents
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensFullDelta {
+    /// The server supports deltas for full documents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<bool>,
+}
+impl SemanticTokensFullDelta {
+    #[must_use]
+    pub const fn new(delta: Option<bool>) -> Self {
+        Self { delta }
+    }
+}
+
+/// A text document identifier to optionally denote a specific version of a text document.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionalVersionedTextDocumentIdentifier {
+    /// The version number of this document. If a versioned text document identifier
+    /// is sent from the server to the client and the file is not open in the editor
+    /// (the server has not received an open notification before) the server can send
+    /// `null` to indicate that the version is unknown and the content on disk is the
+    /// truth (as specified with document content ownership).
+    pub version: Option<i32>,
+    #[serde(flatten)]
+    pub text_document_identifier: TextDocumentIdentifier,
+}
+impl OptionalVersionedTextDocumentIdentifier {
+    #[must_use]
+    pub const fn new(
+        version: Option<i32>,
+        text_document_identifier: TextDocumentIdentifier,
+    ) -> Self {
+        Self {
+            version,
+            text_document_identifier,
+        }
+    }
+}
+
+/// A special text edit with an additional change annotation.
+///
+/// @since 3.16.0.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotatedTextEdit {
+    /// The actual identifier of the change annotation
+    pub annotation_id: ChangeAnnotationIdentifier,
+    #[serde(flatten)]
+    pub text_edit: TextEdit,
+}
+impl AnnotatedTextEdit {
+    #[must_use]
+    pub const fn new(annotation_id: ChangeAnnotationIdentifier, text_edit: TextEdit) -> Self {
+        Self {
+            annotation_id,
+            text_edit,
+        }
+    }
+}
+
+/// An interactive text edit.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetTextEdit {
+    /// The range of the text document to be manipulated.
+    pub range: Range,
+    /// The snippet to be inserted.
+    pub snippet: StringValue,
+    /// The actual identifier of the snippet edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+}
+impl SnippetTextEdit {
+    #[must_use]
+    pub const fn new(
+        range: Range,
+        snippet: StringValue,
+        annotation_id: Option<ChangeAnnotationIdentifier>,
+    ) -> Self {
+        Self {
+            range,
+            snippet,
+            annotation_id,
+        }
+    }
+}
+
+/// A generic resource operation.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceOperation {
+    /// The resource operation kind.
+    pub kind: String,
+    /// An optional annotation identifier describing the operation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<ChangeAnnotationIdentifier>,
+}
+impl ResourceOperation {
+    #[must_use]
+    pub const fn new(kind: String, annotation_id: Option<ChangeAnnotationIdentifier>) -> Self {
+        Self {
+            kind,
+            annotation_id,
+        }
+    }
+}
+
+/// Options to create a file.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFileOptions {
+    /// Overwrite existing file. Overwrite wins over `ignoreIfExists`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    /// Ignore if exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_if_exists: Option<bool>,
+}
+impl CreateFileOptions {
+    #[must_use]
+    pub const fn new(overwrite: Option<bool>, ignore_if_exists: Option<bool>) -> Self {
+        Self {
+            overwrite,
+            ignore_if_exists,
+        }
+    }
+}
+
+/// Rename file options
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFileOptions {
+    /// Overwrite target if existing. Overwrite wins over `ignoreIfExists`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    /// Ignores if target exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_if_exists: Option<bool>,
+}
+impl RenameFileOptions {
+    #[must_use]
+    pub const fn new(overwrite: Option<bool>, ignore_if_exists: Option<bool>) -> Self {
+        Self {
+            overwrite,
+            ignore_if_exists,
+        }
+    }
+}
+
+/// Delete file options
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFileOptions {
+    /// Delete the content recursively if a folder is denoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+    /// Ignore the operation if the file doesn't exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_if_not_exists: Option<bool>,
+}
+impl DeleteFileOptions {
+    #[must_use]
+    pub const fn new(recursive: Option<bool>, ignore_if_not_exists: Option<bool>) -> Self {
+        Self {
+            recursive,
+            ignore_if_not_exists,
+        }
+    }
+}
+
+/// A pattern to describe in which file operation requests or notifications
+/// the server is interested in receiving.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOperationPattern {
+    /// The glob pattern to match. Glob patterns can have the following syntax:
+    /// - `*` to match zero or more characters in a path segment
+    /// - `?` to match on one character in a path segment
+    /// - `**` to match any number of path segments, including none
+    /// - `{}` to group sub patterns into an OR expression. (e.g. `**/*.{ts,js}` matches all TypeScript and JavaScript files)
+    /// - `[]` to declare a range of characters to match in a path segment (e.g., `example.[0-9]` to match on `example.0`, `example.1`, …)
+    /// - `[!...]` to negate a range of characters to match in a path segment (e.g., `example.[!0-9]` to match on `example.a`, `example.b`, but not `example.0`)
+    pub glob: String,
+    /// Whether to match files or folders with this pattern.
+    ///
+    /// Matches both if undefined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<FileOperationPatternKind>,
+    /// Additional options used during matching.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<FileOperationPatternOptions>,
+}
+impl FileOperationPattern {
+    #[must_use]
+    pub const fn new(
+        glob: String,
+        matches: Option<FileOperationPatternKind>,
+        options: Option<FileOperationPatternOptions>,
+    ) -> Self {
+        Self {
+            glob,
+            matches,
+            options,
+        }
+    }
+}
+
+/// A diagnostic report with a full set of problems.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(
+    try_from = "ShadowFullDocumentDiagnosticReport",
+    into = "ShadowFullDocumentDiagnosticReport"
+)]
+pub struct FullDocumentDiagnosticReport {
+    /// An optional result id. If provided it will
+    /// be sent on the next diagnostic request for the
+    /// same document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// The actual items.
+    pub items: Vec<Diagnostic>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowFullDocumentDiagnosticReport {
+    /// An optional result id. If provided it will
+    /// be sent on the next diagnostic request for the
+    /// same document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// The actual items.
+    pub items: Vec<Diagnostic>,
+    pub kind: String,
+}
+impl TryFrom<ShadowFullDocumentDiagnosticReport> for FullDocumentDiagnosticReport {
+    type Error = String;
+    fn try_from(shadow: ShadowFullDocumentDiagnosticReport) -> Result<Self, Self::Error> {
+        if shadow.kind != "full" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            result_id: shadow.result_id,
+            items: shadow.items,
+        })
+    }
+}
+impl From<FullDocumentDiagnosticReport> for ShadowFullDocumentDiagnosticReport {
+    fn from(original: FullDocumentDiagnosticReport) -> Self {
+        Self {
+            result_id: original.result_id,
+            items: original.items,
+            kind: "full".to_string(),
+        }
+    }
+}
+impl FullDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(result_id: Option<String>, items: Vec<Diagnostic>) -> Self {
+        Self { result_id, items }
+    }
+}
+
+/// A diagnostic report indicating that the last returned
+/// report is still accurate.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[serde(
+    try_from = "ShadowUnchangedDocumentDiagnosticReport",
+    into = "ShadowUnchangedDocumentDiagnosticReport"
+)]
+pub struct UnchangedDocumentDiagnosticReport {
+    /// A result id which will be sent on the next
+    /// diagnostic request for the same document.
+    pub result_id: String,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+struct ShadowUnchangedDocumentDiagnosticReport {
+    /// A result id which will be sent on the next
+    /// diagnostic request for the same document.
+    pub result_id: String,
+    pub kind: String,
+}
+impl TryFrom<ShadowUnchangedDocumentDiagnosticReport> for UnchangedDocumentDiagnosticReport {
+    type Error = String;
+    fn try_from(shadow: ShadowUnchangedDocumentDiagnosticReport) -> Result<Self, Self::Error> {
+        if shadow.kind != "unchanged" {
+            return Err(format!("Invalid value for prop kind: {}", shadow.kind));
+        }
+        Ok(Self {
+            result_id: shadow.result_id,
+        })
+    }
+}
+impl From<UnchangedDocumentDiagnosticReport> for ShadowUnchangedDocumentDiagnosticReport {
+    fn from(original: UnchangedDocumentDiagnosticReport) -> Self {
+        Self {
+            result_id: original.result_id,
+            kind: "unchanged".to_string(),
+        }
+    }
+}
+impl UnchangedDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(result_id: String) -> Self {
+        Self { result_id }
+    }
+}
+
+/// A full document diagnostic report for a workspace diagnostic result.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFullDocumentDiagnosticReport {
+    /// The URI for which diagnostic information is reported.
+    pub uri: Uri,
+    /// The version number for which the diagnostics are reported.
+    /// If the document is not marked as open `null` can be provided.
+    pub version: Option<i32>,
+    #[serde(flatten)]
+    pub full_document_diagnostic_report: FullDocumentDiagnosticReport,
+}
+impl WorkspaceFullDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        version: Option<i32>,
+        full_document_diagnostic_report: FullDocumentDiagnosticReport,
+    ) -> Self {
+        Self {
+            uri,
+            version,
+            full_document_diagnostic_report,
+        }
+    }
+}
+
+/// An unchanged document diagnostic report for a workspace diagnostic result.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceUnchangedDocumentDiagnosticReport {
+    /// The URI for which diagnostic information is reported.
+    pub uri: Uri,
+    /// The version number for which the diagnostics are reported.
+    /// If the document is not marked as open `null` can be provided.
+    pub version: Option<i32>,
+    #[serde(flatten)]
+    pub unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport,
+}
+impl WorkspaceUnchangedDocumentDiagnosticReport {
+    #[must_use]
+    pub const fn new(
+        uri: Uri,
+        version: Option<i32>,
+        unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport,
+    ) -> Self {
+        Self {
+            uri,
+            version,
+            unchanged_document_diagnostic_report,
+        }
+    }
+}
+
+/// A notebook cell.
+///
+/// A cell's document URI must be unique across ALL notebook
+/// cells and can therefore be used to uniquely identify a
+/// notebook cell or the cell's text document.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookCell {
+    /// The cell's kind
+    pub kind: NotebookCellKind,
+    /// The URI of the cell's text document
+    /// content.
+    pub document: Uri,
+    /// Additional metadata stored with the cell.
+    ///
+    /// Note: should always be an object literal (e.g. LSPObject)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<LSPObject>,
+    /// Additional execution summary information
+    /// if supported by the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_summary: Option<ExecutionSummary>,
+}
+impl NotebookCell {
+    #[must_use]
+    pub const fn new(
+        kind: NotebookCellKind,
+        document: Uri,
+        metadata: Option<LSPObject>,
+        execution_summary: Option<ExecutionSummary>,
+    ) -> Self {
+        Self {
+            kind,
+            document,
+            metadata,
+            execution_summary,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentFilterWithNotebook {
+    /// The notebook to be synced If a string
+    /// value is provided it matches against the
+    /// notebook type. '*' matches every notebook.
+    pub notebook: Notebook,
+    /// The cells of the matching notebook to be synced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Vec<NotebookCellLanguage>>,
+}
+impl NotebookDocumentFilterWithNotebook {
+    #[must_use]
+    pub const fn new(notebook: Notebook, cells: Option<Vec<NotebookCellLanguage>>) -> Self {
+        Self { notebook, cells }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentFilterWithCells {
+    /// The notebook to be synced If a string
+    /// value is provided it matches against the
+    /// notebook type. '*' matches every notebook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook: Option<Notebook>,
+    /// The cells of the matching notebook to be synced.
+    pub cells: Vec<NotebookCellLanguage>,
+}
+impl NotebookDocumentFilterWithCells {
+    #[must_use]
+    pub const fn new(notebook: Option<Notebook>, cells: Vec<NotebookCellLanguage>) -> Self {
+        Self { notebook, cells }
+    }
+}
+
+/// Cell changes to a notebook document.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentCellChanges {
+    /// Changes to the cell structure to add or
+    /// remove cells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<NotebookDocumentCellChangeStructure>,
+    /// Changes to notebook cells properties like its
+    /// kind, execution summary or metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<NotebookCell>>,
+    /// Changes to the text content of notebook cells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<Vec<NotebookDocumentCellContentChanges>>,
+}
+impl NotebookDocumentCellChanges {
+    #[must_use]
+    pub const fn new(
+        structure: Option<NotebookDocumentCellChangeStructure>,
+        data: Option<Vec<NotebookCell>>,
+        text_content: Option<Vec<NotebookDocumentCellContentChanges>>,
+    ) -> Self {
+        Self {
+            structure,
+            data,
+            text_content,
+        }
+    }
+}
+
+/// Describes the currently selected completion item.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedCompletionInfo {
+    /// The range that will be replaced if this completion item is accepted.
+    pub range: Range,
+    /// The text the range will be replaced with if this completion is accepted.
+    pub text: String,
+}
+impl SelectedCompletionInfo {
+    #[must_use]
+    pub const fn new(range: Range, text: String) -> Self {
+        Self { range, text }
+    }
+}
+
+/// Information about the client
+///
+/// @since 3.15.0
+/// @since 3.18.0 ClientInfo type name added.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientInfo {
     /// The name of the client as defined by the client.
     pub name: String,
@@ -1135,535 +12530,843 @@ pub struct ClientInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
-
-#[derive(Debug, PartialEq, Clone, Copy, Deserialize, Serialize)]
-pub struct InitializedParams {}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct GenericRegistrationOptions {
-    #[serde(flatten)]
-    pub text_document_registration_options: TextDocumentRegistrationOptions,
-
-    #[serde(flatten)]
-    pub options: GenericOptions,
-
-    #[serde(flatten)]
-    pub static_registration_options: StaticRegistrationOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct GenericOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct GenericParams {
-    #[serde(flatten)]
-    pub text_document_position_params: TextDocumentPositionParams,
-
-    #[serde(flatten)]
-    pub work_done_progress_params: WorkDoneProgressParams,
-
-    #[serde(flatten)]
-    pub partial_result_params: PartialResultParams,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DynamicRegistrationClientCapabilities {
-    /// This capability supports dynamic registration.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dynamic_registration: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GotoCapability {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dynamic_registration: Option<bool>,
-
-    /// The client supports additional metadata in the form of definition links.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link_support: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceEditClientCapabilities {
-    /// The client supports versioned document changes in `WorkspaceEdit`s
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_changes: Option<bool>,
-
-    /// The resource operations the client supports. Clients should at least
-    /// support 'create', 'rename' and 'delete' files and folders.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resource_operations: Option<Vec<ResourceOperationKind>>,
-
-    /// The failure handling strategy of a client if applying the workspace edit fails.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_handling: Option<FailureHandlingKind>,
-
-    /// Whether the client normalizes line endings to the client specific
-    /// setting.
-    /// If set to `true` the client will normalize line ending characters
-    /// in a workspace edit to the client specific new line character(s).
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub normalizes_line_endings: Option<bool>,
-
-    /// Whether the client in general supports change annotations on text edits,
-    /// create file, rename file and delete file changes.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub change_annotation_support: Option<ChangeAnnotationWorkspaceEditClientCapabilities>,
-}
-
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize, Copy, Clone)]
-#[serde(rename_all = "lowercase")]
-pub enum ResourceOperationKind {
-    Create,
-    Rename,
-    Delete,
-}
-
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize, Copy, Clone)]
-#[serde(rename_all = "camelCase")]
-pub enum FailureHandlingKind {
-    Abort,
-    Transactional,
-    TextOnlyTransactional,
-    Undo,
-}
-
-/// A symbol kind.
-#[derive(Eq, PartialEq, Copy, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SymbolKind(i32);
-lsp_enum! {
-impl SymbolKind {
-    pub const FILE: SymbolKind = SymbolKind(1);
-    pub const MODULE: SymbolKind = SymbolKind(2);
-    pub const NAMESPACE: SymbolKind = SymbolKind(3);
-    pub const PACKAGE: SymbolKind = SymbolKind(4);
-    pub const CLASS: SymbolKind = SymbolKind(5);
-    pub const METHOD: SymbolKind = SymbolKind(6);
-    pub const PROPERTY: SymbolKind = SymbolKind(7);
-    pub const FIELD: SymbolKind = SymbolKind(8);
-    pub const CONSTRUCTOR: SymbolKind = SymbolKind(9);
-    pub const ENUM: SymbolKind = SymbolKind(10);
-    pub const INTERFACE: SymbolKind = SymbolKind(11);
-    pub const FUNCTION: SymbolKind = SymbolKind(12);
-    pub const VARIABLE: SymbolKind = SymbolKind(13);
-    pub const CONSTANT: SymbolKind = SymbolKind(14);
-    pub const STRING: SymbolKind = SymbolKind(15);
-    pub const NUMBER: SymbolKind = SymbolKind(16);
-    pub const BOOLEAN: SymbolKind = SymbolKind(17);
-    pub const ARRAY: SymbolKind = SymbolKind(18);
-    pub const OBJECT: SymbolKind = SymbolKind(19);
-    pub const KEY: SymbolKind = SymbolKind(20);
-    pub const NULL: SymbolKind = SymbolKind(21);
-    pub const ENUM_MEMBER: SymbolKind = SymbolKind(22);
-    pub const STRUCT: SymbolKind = SymbolKind(23);
-    pub const EVENT: SymbolKind = SymbolKind(24);
-    pub const OPERATOR: SymbolKind = SymbolKind(25);
-    pub const TYPE_PARAMETER: SymbolKind = SymbolKind(26);
-}
-}
-
-impl SymbolKind {
-    pub fn all() -> Vec<Self> {
-        (1..=26).map(Self).collect()
+impl ClientInfo {
+    #[must_use]
+    pub const fn new(name: String, version: Option<String>) -> Self {
+        Self { name, version }
     }
 }
 
-/// Specific capabilities for the `SymbolKind` in the `workspace/symbol` request.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SymbolKindCapability {
-    /// The symbol kind values the client supports. When this
-    /// property exists the client also guarantees that it will
-    /// handle values outside its set gracefully and falls back
-    /// to a default value when unknown.
-    ///
-    /// If this property is not present the client only supports
-    /// the symbol kinds from `File` to `Array` as defined in
-    /// the initial version of the protocol.
-    pub value_set: Option<Vec<SymbolKind>>,
-}
-
-/// Workspace specific client capabilities.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceClientCapabilities {
-    /// The client supports applying batch edits to the workspace by supporting
-    /// the request 'workspace/applyEdit'
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub apply_edit: Option<bool>,
-
-    /// Capabilities specific to `WorkspaceEdit`s
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_edit: Option<WorkspaceEditClientCapabilities>,
-
-    /// Capabilities specific to the `workspace/didChangeConfiguration` notification.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub did_change_configuration: Option<DidChangeConfigurationClientCapabilities>,
-
-    /// Capabilities specific to the `workspace/didChangeWatchedFiles` notification.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub did_change_watched_files: Option<DidChangeWatchedFilesClientCapabilities>,
-
-    /// Capabilities specific to the `workspace/symbol` request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<WorkspaceSymbolClientCapabilities>,
-
-    /// Capabilities specific to the `workspace/executeCommand` request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execute_command: Option<ExecuteCommandClientCapabilities>,
-
-    /// The client has support for workspace folders.
-    ///
-    /// @since 3.6.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_folders: Option<bool>,
-
-    /// The client supports `workspace/configuration` requests.
-    ///
-    /// @since 3.6.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub configuration: Option<bool>,
-
-    /// Capabilities specific to the semantic token requests scoped to the workspace.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub semantic_tokens: Option<SemanticTokensWorkspaceClientCapabilities>,
-
-    /// Capabilities specific to the code lens requests scoped to the workspace.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_lens: Option<CodeLensWorkspaceClientCapabilities>,
-
-    /// The client has support for file requests/notifications.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_operations: Option<WorkspaceFileOperationsClientCapabilities>,
-
-    /// Client workspace capabilities specific to inline values.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inline_value: Option<InlineValueWorkspaceClientCapabilities>,
-
-    /// Client workspace capabilities specific to inlay hints.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inlay_hint: Option<InlayHintWorkspaceClientCapabilities>,
-
-    /// Client workspace capabilities specific to diagnostics.
-    /// since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<DiagnosticWorkspaceClientCapabilities>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentSyncClientCapabilities {
-    /// Whether text document synchronization supports dynamic registration.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dynamic_registration: Option<bool>,
-
-    /// The client supports sending will save notifications.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub will_save: Option<bool>,
-
-    /// The client supports sending a will save request and
-    /// waits for a response providing text edits which will
-    /// be applied to the document before it is saved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub will_save_wait_until: Option<bool>,
-
-    /// The client supports did save notifications.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub did_save: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublishDiagnosticsClientCapabilities {
-    /// Whether the clients accepts diagnostics with related information.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub related_information: Option<bool>,
-
-    /// Client supports the tag property to provide meta data about a diagnostic.
-    /// Clients supporting tags have to handle unknown tags gracefully.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "TagSupport::deserialize_compat"
-    )]
-    pub tag_support: Option<TagSupport<DiagnosticTag>>,
-
-    /// Whether the client interprets the version property of the
-    /// `textDocument/publishDiagnostics` notification's parameter.
-    ///
-    /// @since 3.15.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version_support: Option<bool>,
-
-    /// Client supports a codeDescription property
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_description_support: Option<bool>,
-
-    /// Whether code action supports the `data` property which is
-    /// preserved between a `textDocument/publishDiagnostics` and
-    /// `textDocument/codeAction` request.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_support: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TagSupport<T> {
-    /// The tags supported by the client.
-    pub value_set: Vec<T>,
-}
-
-impl<T> TagSupport<T> {
-    /// Support for deserializing a boolean tag Support, in case it's present.
-    ///
-    /// This is currently the case for vscode 1.41.1
-    fn deserialize_compat<'de, S>(serializer: S) -> Result<Option<TagSupport<T>>, S::Error>
-    where
-        S: serde::Deserializer<'de>,
-        T: serde::Deserialize<'de>,
-    {
-        Ok(
-            match Option::<Value>::deserialize(serializer).map_err(serde::de::Error::custom)? {
-                Some(Value::Bool(false)) => None,
-                Some(Value::Bool(true)) => Some(TagSupport { value_set: vec![] }),
-                Some(other) => {
-                    Some(TagSupport::<T>::deserialize(other).map_err(serde::de::Error::custom)?)
-                }
-                None => None,
-            },
-        )
-    }
-}
-
-/// Text document specific client capabilities.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentClientCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub synchronization: Option<TextDocumentSyncClientCapabilities>,
-    /// Capabilities specific to the `textDocument/completion`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion: Option<CompletionClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/hover`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hover: Option<HoverClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/signatureHelp`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature_help: Option<SignatureHelpClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/references`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub references: Option<ReferenceClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/documentHighlight`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_highlight: Option<DocumentHighlightClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/documentSymbol`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_symbol: Option<DocumentSymbolClientCapabilities>,
-    /// Capabilities specific to the `textDocument/formatting`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub formatting: Option<DocumentFormattingClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/rangeFormatting`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub range_formatting: Option<DocumentRangeFormattingClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/onTypeFormatting`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_type_formatting: Option<DocumentOnTypeFormattingClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/declaration`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub declaration: Option<GotoCapability>,
-
-    /// Capabilities specific to the `textDocument/definition`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub definition: Option<GotoCapability>,
-
-    /// Capabilities specific to the `textDocument/typeDefinition`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub type_definition: Option<GotoCapability>,
-
-    /// Capabilities specific to the `textDocument/implementation`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub implementation: Option<GotoCapability>,
-
-    /// Capabilities specific to the `textDocument/codeAction`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_action: Option<CodeActionClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/codeLens`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_lens: Option<CodeLensClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/documentLink`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_link: Option<DocumentLinkClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/documentColor` and the
-    /// `textDocument/colorPresentation` request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_provider: Option<DocumentColorClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/rename`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rename: Option<RenameClientCapabilities>,
-
-    /// Capabilities specific to `textDocument/publishDiagnostics`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub publish_diagnostics: Option<PublishDiagnosticsClientCapabilities>,
-
-    /// Capabilities specific to `textDocument/foldingRange` requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub folding_range: Option<FoldingRangeClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/selectionRange` request.
-    ///
-    /// @since 3.15.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection_range: Option<SelectionRangeClientCapabilities>,
-
-    /// Capabilities specific to `textDocument/linkedEditingRange` requests.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub linked_editing_range: Option<LinkedEditingRangeClientCapabilities>,
-
-    /// Capabilities specific to the various call hierarchy requests.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_hierarchy: Option<CallHierarchyClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/semanticTokens/*` requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub semantic_tokens: Option<SemanticTokensClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/moniker` request.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub moniker: Option<MonikerClientCapabilities>,
-
-    /// Capabilities specific to the various type hierarchy requests.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub type_hierarchy: Option<TypeHierarchyClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/inlineValue` request.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inline_value: Option<InlineValueClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/inlayHint` request.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inlay_hint: Option<InlayHintClientCapabilities>,
-
-    /// Capabilities specific to the diagnostic pull model.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<DiagnosticClientCapabilities>,
-
-    /// Capabilities specific to the `textDocument/inlineCompletion` request.
-    ///
-    /// @since 3.18.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg(feature = "proposed")]
-    pub inline_completion: Option<InlineCompletionClientCapabilities>,
-}
-
-/// Where ClientCapabilities are currently empty:
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
+/// Defines the capabilities provided by the client.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilities {
     /// Workspace specific client capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceClientCapabilities>,
-
     /// Text document specific client capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_document: Option<TextDocumentClientCapabilities>,
-
+    /// Capabilities specific to the notebook document support.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook_document: Option<NotebookDocumentClientCapabilities>,
     /// Window specific client capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowClientCapabilities>,
-
     /// General client capabilities.
+    ///
+    /// @since 3.16.0
     #[serde(skip_serializing_if = "Option::is_none")]
     pub general: Option<GeneralClientCapabilities>,
-
-    /// Unofficial UT8-offsets extension.
-    ///
-    /// See https://clangd.llvm.org/extensions.html#utf-8-offsets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg(feature = "proposed")]
-    pub offset_encoding: Option<Vec<String>>,
-
     /// Experimental client capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<Value>,
+    pub experimental: Option<LSPAny>,
+}
+impl ClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        workspace: Option<WorkspaceClientCapabilities>,
+        text_document: Option<TextDocumentClientCapabilities>,
+        notebook_document: Option<NotebookDocumentClientCapabilities>,
+        window: Option<WindowClientCapabilities>,
+        general: Option<GeneralClientCapabilities>,
+        experimental: Option<LSPAny>,
+    ) -> Self {
+        Self {
+            workspace,
+            text_document,
+            notebook_document,
+            window,
+            general,
+            experimental,
+        }
+    }
 }
 
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentSyncOptions {
+    /// Open and close notifications are sent to the server. If omitted open close notification should not
+    /// be sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_close: Option<bool>,
+    /// Change notifications are sent to the server. See TextDocumentSyncKind.None, TextDocumentSyncKind.Full
+    /// and TextDocumentSyncKind.Incremental. If omitted it defaults to TextDocumentSyncKind.None.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<TextDocumentSyncKind>,
+    /// If present will save notifications are sent to the server. If omitted the notification should not be
+    /// sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_save: Option<bool>,
+    /// If present will save wait until requests are sent to the server. If omitted the request should not be
+    /// sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_save_wait_until: Option<bool>,
+    /// If present save notifications are sent to the server. If omitted the notification should not be
+    /// sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save: Option<Save>,
+}
+impl TextDocumentSyncOptions {
+    #[must_use]
+    pub const fn new(
+        open_close: Option<bool>,
+        change: Option<TextDocumentSyncKind>,
+        will_save: Option<bool>,
+        will_save_wait_until: Option<bool>,
+        save: Option<Save>,
+    ) -> Self {
+        Self {
+            open_close,
+            change,
+            will_save,
+            will_save_wait_until,
+            save,
+        }
+    }
+}
+
+/// Defines workspace specific capabilities of the server.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOptions {
+    /// The server supports workspace folder.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_folders: Option<WorkspaceFoldersServerCapabilities>,
+    /// The server is interested in notifications/requests for operations on files.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_operations: Option<FileOperationOptions>,
+    /// The server supports the `workspace/textDocumentContent` request.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_document_content: Option<TextDocumentContent>,
+}
+impl WorkspaceOptions {
+    #[must_use]
+    pub const fn new(
+        workspace_folders: Option<WorkspaceFoldersServerCapabilities>,
+        file_operations: Option<FileOperationOptions>,
+        text_document_content: Option<TextDocumentContent>,
+    ) -> Self {
+        Self {
+            workspace_folders,
+            file_operations,
+            text_document_content,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentChangePartial {
+    /// The range of the document that changed.
+    pub range: Range,
+    /// The optional length of the range that got replaced.
+    ///
+    /// @deprecated use range instead.
+    #[deprecated(note = "use range instead.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_length: Option<u32>,
+    /// The new text for the provided range.
+    pub text: String,
+}
+impl TextDocumentContentChangePartial {
+    #[must_use]
+    pub const fn new(range: Range, range_length: Option<u32>, text: String) -> Self {
+        Self {
+            range,
+            range_length,
+            text,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentChangeWholeDocument {
+    /// The new text of the whole document.
+    pub text: String,
+}
+impl TextDocumentContentChangeWholeDocument {
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self { text }
+    }
+}
+
+/// Structure to capture a description for an error code.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeDescription {
+    /// An URI to open with more information about the diagnostic error.
+    pub href: Uri,
+}
+impl CodeDescription {
+    #[must_use]
+    pub const fn new(href: Uri) -> Self {
+        Self { href }
+    }
+}
+
+/// Represents a related message and source code location for a diagnostic. This should be
+/// used to point to code locations that cause or related to a diagnostics, e.g when duplicating
+/// a symbol in a scope.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticRelatedInformation {
+    /// The location of this related diagnostic information.
+    pub location: Location,
+    /// The message of this related diagnostic information.
+    pub message: String,
+}
+impl DiagnosticRelatedInformation {
+    #[must_use]
+    pub const fn new(location: Location, message: String) -> Self {
+        Self { location, message }
+    }
+}
+
+/// Edit range variant that includes ranges for insert and replace operations.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct EditRangeWithInsertReplace {
+    pub insert: Range,
+    pub replace: Range,
+}
+impl EditRangeWithInsertReplace {
+    #[must_use]
+    pub const fn new(insert: Range, replace: Range) -> Self {
+        Self { insert, replace }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCompletionItemOptions {
+    /// The server has support for completion item label
+    /// details (see also `CompletionItemLabelDetails`) when
+    /// receiving a completion item in a resolve call.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_details_support: Option<bool>,
+}
+impl ServerCompletionItemOptions {
+    #[must_use]
+    pub const fn new(label_details_support: Option<bool>) -> Self {
+        Self {
+            label_details_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+/// @deprecated use MarkupContent instead.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+#[deprecated(note = "use MarkupContent instead.")]
+pub struct MarkedStringWithLanguage {
+    pub language: String,
+    pub value: String,
+}
+impl MarkedStringWithLanguage {
+    #[must_use]
+    pub const fn new(language: String, value: String) -> Self {
+        Self { language, value }
+    }
+}
+
+/// Represents a parameter of a callable-signature. A parameter can
+/// have a label and a doc-comment.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterInformation {
+    /// The label of this parameter information.
+    ///
+    /// Either a string or an inclusive start and exclusive end offsets within its containing
+    /// signature label. (see SignatureInformation.label). The offsets are based on a UTF-16
+    /// string representation as `Position` and `Range` does.
+    ///
+    /// To avoid ambiguities a server should use the [start, end] offset value instead of using
+    /// a substring. Whether a client support this is controlled via `labelOffsetSupport` client
+    /// capability.
+    ///
+    /// *Note*: a label of type string should be a substring of its containing signature label.
+    /// Its intended use case is to highlight the parameter label part in the `SignatureInformation.label`.
+    pub label: ParameterInformationLabel,
+    /// The human-readable doc-comment of this parameter. Will be shown
+    /// in the UI but can be omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<Documentation>,
+}
+impl ParameterInformation {
+    #[must_use]
+    pub const fn new(
+        label: ParameterInformationLabel,
+        documentation: Option<Documentation>,
+    ) -> Self {
+        Self {
+            label,
+            documentation,
+        }
+    }
+}
+
+/// Documentation for a class of code actions.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionKindDocumentation {
+    /// The kind of the code action being documented.
+    ///
+    /// If the kind is generic, such as `CodeActionKind.Refactor`, the documentation will be shown whenever any
+    /// refactorings are returned. If the kind if more specific, such as `CodeActionKind.RefactorExtract`, the
+    /// documentation will only be shown when extract refactoring code actions are returned.
+    pub kind: CodeActionKind,
+    /// Command that is ued to display the documentation to the user.
+    ///
+    /// The title of this documentation code action is taken from [`Command::title`]
+    pub command: Command,
+}
+impl CodeActionKindDocumentation {
+    #[must_use]
+    pub const fn new(kind: CodeActionKind, command: Command) -> Self {
+        Self { kind, command }
+    }
+}
+
+/// Matching options for the file operation pattern.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOperationPatternOptions {
+    /// The pattern should be matched ignoring casing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_case: Option<bool>,
+}
+impl FileOperationPatternOptions {
+    #[must_use]
+    pub const fn new(ignore_case: Option<bool>) -> Self {
+        Self { ignore_case }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionSummary {
+    /// A strict monotonically increasing value
+    /// indicating the execution order of a cell
+    /// inside a notebook.
+    pub execution_order: u32,
+    /// Whether the execution was successful or
+    /// not if known by the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+}
+impl ExecutionSummary {
+    #[must_use]
+    pub const fn new(execution_order: u32, success: Option<bool>) -> Self {
+        Self {
+            execution_order,
+            success,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookCellLanguage {
+    pub language: String,
+}
+impl NotebookCellLanguage {
+    #[must_use]
+    pub const fn new(language: String) -> Self {
+        Self { language }
+    }
+}
+
+/// Structural changes to cells in a notebook document.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentCellChangeStructure {
+    /// The change to the cell array.
+    pub array: NotebookCellArrayChange,
+    /// Additional opened cell text documents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_open: Option<Vec<TextDocumentItem>>,
+    /// Additional closed cell text documents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_close: Option<Vec<TextDocumentIdentifier>>,
+}
+impl NotebookDocumentCellChangeStructure {
+    #[must_use]
+    pub const fn new(
+        array: NotebookCellArrayChange,
+        did_open: Option<Vec<TextDocumentItem>>,
+        did_close: Option<Vec<TextDocumentIdentifier>>,
+    ) -> Self {
+        Self {
+            array,
+            did_open,
+            did_close,
+        }
+    }
+}
+
+/// Content changes to a cell in a notebook document.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentCellContentChanges {
+    pub document: VersionedTextDocumentIdentifier,
+    pub changes: Vec<TextDocumentContentChangeEvent>,
+}
+impl NotebookDocumentCellContentChanges {
+    #[must_use]
+    pub const fn new(
+        document: VersionedTextDocumentIdentifier,
+        changes: Vec<TextDocumentContentChangeEvent>,
+    ) -> Self {
+        Self { document, changes }
+    }
+}
+
+/// Workspace specific client capabilities.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceClientCapabilities {
+    /// The client supports applying batch edits
+    /// to the workspace by supporting the request
+    /// 'workspace/applyEdit'
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_edit: Option<bool>,
+    /// Capabilities specific to `WorkspaceEdit`s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_edit: Option<WorkspaceEditClientCapabilities>,
+    /// Capabilities specific to the `workspace/didChangeConfiguration` notification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_change_configuration: Option<DidChangeConfigurationClientCapabilities>,
+    /// Capabilities specific to the `workspace/didChangeWatchedFiles` notification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_change_watched_files: Option<DidChangeWatchedFilesClientCapabilities>,
+    /// Capabilities specific to the `workspace/symbol` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<WorkspaceSymbolClientCapabilities>,
+    /// Capabilities specific to the `workspace/executeCommand` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_command: Option<ExecuteCommandClientCapabilities>,
+    /// The client has support for workspace folders.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_folders: Option<bool>,
+    /// The client supports `workspace/configuration` requests.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<bool>,
+    /// Capabilities specific to the semantic token requests scoped to the
+    /// workspace.
+    ///
+    /// @since 3.16.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_tokens: Option<SemanticTokensWorkspaceClientCapabilities>,
+    /// Capabilities specific to the code lens requests scoped to the
+    /// workspace.
+    ///
+    /// @since 3.16.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_lens: Option<CodeLensWorkspaceClientCapabilities>,
+    /// The client has support for file notifications/requests for user operations on files.
+    ///
+    /// Since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_operations: Option<FileOperationClientCapabilities>,
+    /// Capabilities specific to the inline values requests scoped to the
+    /// workspace.
+    ///
+    /// @since 3.17.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_value: Option<InlineValueWorkspaceClientCapabilities>,
+    /// Capabilities specific to the inlay hint requests scoped to the
+    /// workspace.
+    ///
+    /// @since 3.17.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inlay_hint: Option<InlayHintWorkspaceClientCapabilities>,
+    /// Capabilities specific to the diagnostic requests scoped to the
+    /// workspace.
+    ///
+    /// @since 3.17.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticWorkspaceClientCapabilities>,
+    /// Capabilities specific to the folding range requests scoped to the workspace.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folding_range: Option<FoldingRangeWorkspaceClientCapabilities>,
+    /// Capabilities specific to the `workspace/textDocumentContent` request.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_document_content: Option<TextDocumentContentClientCapabilities>,
+}
+impl WorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        apply_edit: Option<bool>,
+        workspace_edit: Option<WorkspaceEditClientCapabilities>,
+        did_change_configuration: Option<DidChangeConfigurationClientCapabilities>,
+        did_change_watched_files: Option<DidChangeWatchedFilesClientCapabilities>,
+        symbol: Option<WorkspaceSymbolClientCapabilities>,
+        execute_command: Option<ExecuteCommandClientCapabilities>,
+        workspace_folders: Option<bool>,
+        configuration: Option<bool>,
+        semantic_tokens: Option<SemanticTokensWorkspaceClientCapabilities>,
+        code_lens: Option<CodeLensWorkspaceClientCapabilities>,
+        file_operations: Option<FileOperationClientCapabilities>,
+        inline_value: Option<InlineValueWorkspaceClientCapabilities>,
+        inlay_hint: Option<InlayHintWorkspaceClientCapabilities>,
+        diagnostics: Option<DiagnosticWorkspaceClientCapabilities>,
+        folding_range: Option<FoldingRangeWorkspaceClientCapabilities>,
+        text_document_content: Option<TextDocumentContentClientCapabilities>,
+    ) -> Self {
+        Self {
+            apply_edit,
+            workspace_edit,
+            did_change_configuration,
+            did_change_watched_files,
+            symbol,
+            execute_command,
+            workspace_folders,
+            configuration,
+            semantic_tokens,
+            code_lens,
+            file_operations,
+            inline_value,
+            inlay_hint,
+            diagnostics,
+            folding_range,
+            text_document_content,
+        }
+    }
+}
+
+/// Text document specific client capabilities.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentClientCapabilities {
+    /// Defines which synchronization capabilities the client supports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synchronization: Option<TextDocumentSyncClientCapabilities>,
+    /// Defines which filters the client supports.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<TextDocumentFilterClientCapabilities>,
+    /// Capabilities specific to the `textDocument/completion` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionClientCapabilities>,
+    /// Capabilities specific to the `textDocument/hover` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hover: Option<HoverClientCapabilities>,
+    /// Capabilities specific to the `textDocument/signatureHelp` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_help: Option<SignatureHelpClientCapabilities>,
+    /// Capabilities specific to the `textDocument/declaration` request.
+    ///
+    /// @since 3.14.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<DeclarationClientCapabilities>,
+    /// Capabilities specific to the `textDocument/definition` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DefinitionClientCapabilities>,
+    /// Capabilities specific to the `textDocument/typeDefinition` request.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_definition: Option<TypeDefinitionClientCapabilities>,
+    /// Capabilities specific to the `textDocument/implementation` request.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<ImplementationClientCapabilities>,
+    /// Capabilities specific to the `textDocument/references` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<ReferenceClientCapabilities>,
+    /// Capabilities specific to the `textDocument/documentHighlight` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_highlight: Option<DocumentHighlightClientCapabilities>,
+    /// Capabilities specific to the `textDocument/documentSymbol` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_symbol: Option<DocumentSymbolClientCapabilities>,
+    /// Capabilities specific to the `textDocument/codeAction` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_action: Option<CodeActionClientCapabilities>,
+    /// Capabilities specific to the `textDocument/codeLens` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_lens: Option<CodeLensClientCapabilities>,
+    /// Capabilities specific to the `textDocument/documentLink` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_link: Option<DocumentLinkClientCapabilities>,
+    /// Capabilities specific to the `textDocument/documentColor` and the
+    /// `textDocument/colorPresentation` request.
+    ///
+    /// @since 3.6.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_provider: Option<DocumentColorClientCapabilities>,
+    /// Capabilities specific to the `textDocument/formatting` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatting: Option<DocumentFormattingClientCapabilities>,
+    /// Capabilities specific to the `textDocument/rangeFormatting` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_formatting: Option<DocumentRangeFormattingClientCapabilities>,
+    /// Capabilities specific to the `textDocument/onTypeFormatting` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_type_formatting: Option<DocumentOnTypeFormattingClientCapabilities>,
+    /// Capabilities specific to the `textDocument/rename` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename: Option<RenameClientCapabilities>,
+    /// Capabilities specific to the `textDocument/foldingRange` request.
+    ///
+    /// @since 3.10.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folding_range: Option<FoldingRangeClientCapabilities>,
+    /// Capabilities specific to the `textDocument/selectionRange` request.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_range: Option<SelectionRangeClientCapabilities>,
+    /// Capabilities specific to the `textDocument/publishDiagnostics` notification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_diagnostics: Option<PublishDiagnosticsClientCapabilities>,
+    /// Capabilities specific to the various call hierarchy requests.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_hierarchy: Option<CallHierarchyClientCapabilities>,
+    /// Capabilities specific to the various semantic token request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_tokens: Option<SemanticTokensClientCapabilities>,
+    /// Capabilities specific to the `textDocument/linkedEditingRange` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_editing_range: Option<LinkedEditingRangeClientCapabilities>,
+    /// Client capabilities specific to the `textDocument/moniker` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moniker: Option<MonikerClientCapabilities>,
+    /// Capabilities specific to the various type hierarchy requests.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_hierarchy: Option<TypeHierarchyClientCapabilities>,
+    /// Capabilities specific to the `textDocument/inlineValue` request.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_value: Option<InlineValueClientCapabilities>,
+    /// Capabilities specific to the `textDocument/inlayHint` request.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inlay_hint: Option<InlayHintClientCapabilities>,
+    /// Capabilities specific to the diagnostic pull model.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<DiagnosticClientCapabilities>,
+    /// Client capabilities specific to inline completions.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_completion: Option<InlineCompletionClientCapabilities>,
+}
+impl TextDocumentClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        synchronization: Option<TextDocumentSyncClientCapabilities>,
+        filters: Option<TextDocumentFilterClientCapabilities>,
+        completion: Option<CompletionClientCapabilities>,
+        hover: Option<HoverClientCapabilities>,
+        signature_help: Option<SignatureHelpClientCapabilities>,
+        declaration: Option<DeclarationClientCapabilities>,
+        definition: Option<DefinitionClientCapabilities>,
+        type_definition: Option<TypeDefinitionClientCapabilities>,
+        implementation: Option<ImplementationClientCapabilities>,
+        references: Option<ReferenceClientCapabilities>,
+        document_highlight: Option<DocumentHighlightClientCapabilities>,
+        document_symbol: Option<DocumentSymbolClientCapabilities>,
+        code_action: Option<CodeActionClientCapabilities>,
+        code_lens: Option<CodeLensClientCapabilities>,
+        document_link: Option<DocumentLinkClientCapabilities>,
+        color_provider: Option<DocumentColorClientCapabilities>,
+        formatting: Option<DocumentFormattingClientCapabilities>,
+        range_formatting: Option<DocumentRangeFormattingClientCapabilities>,
+        on_type_formatting: Option<DocumentOnTypeFormattingClientCapabilities>,
+        rename: Option<RenameClientCapabilities>,
+        folding_range: Option<FoldingRangeClientCapabilities>,
+        selection_range: Option<SelectionRangeClientCapabilities>,
+        publish_diagnostics: Option<PublishDiagnosticsClientCapabilities>,
+        call_hierarchy: Option<CallHierarchyClientCapabilities>,
+        semantic_tokens: Option<SemanticTokensClientCapabilities>,
+        linked_editing_range: Option<LinkedEditingRangeClientCapabilities>,
+        moniker: Option<MonikerClientCapabilities>,
+        type_hierarchy: Option<TypeHierarchyClientCapabilities>,
+        inline_value: Option<InlineValueClientCapabilities>,
+        inlay_hint: Option<InlayHintClientCapabilities>,
+        diagnostic: Option<DiagnosticClientCapabilities>,
+        inline_completion: Option<InlineCompletionClientCapabilities>,
+    ) -> Self {
+        Self {
+            synchronization,
+            filters,
+            completion,
+            hover,
+            signature_help,
+            declaration,
+            definition,
+            type_definition,
+            implementation,
+            references,
+            document_highlight,
+            document_symbol,
+            code_action,
+            code_lens,
+            document_link,
+            color_provider,
+            formatting,
+            range_formatting,
+            on_type_formatting,
+            rename,
+            folding_range,
+            selection_range,
+            publish_diagnostics,
+            call_hierarchy,
+            semantic_tokens,
+            linked_editing_range,
+            moniker,
+            type_hierarchy,
+            inline_value,
+            inlay_hint,
+            diagnostic,
+            inline_completion,
+        }
+    }
+}
+
+/// Capabilities specific to the notebook document support.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentClientCapabilities {
+    /// Capabilities specific to notebook document synchronization
+    ///
+    /// @since 3.17.0
+    pub synchronization: NotebookDocumentSyncClientCapabilities,
+}
+impl NotebookDocumentClientCapabilities {
+    #[must_use]
+    pub const fn new(synchronization: NotebookDocumentSyncClientCapabilities) -> Self {
+        Self { synchronization }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowClientCapabilities {
+    /// It indicates whether the client supports server initiated
+    /// progress using the `window/workDoneProgress/create` request.
+    ///
+    /// The capability also controls Whether client supports handling
+    /// of progress notifications. If set servers are allowed to report a
+    /// `workDoneProgress` property in the request specific server
+    /// capabilities.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_done_progress: Option<bool>,
+    /// Capabilities specific to the showMessage request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_message: Option<ShowMessageRequestClientCapabilities>,
+    /// Capabilities specific to the showDocument request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_document: Option<ShowDocumentClientCapabilities>,
+}
+impl WindowClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        work_done_progress: Option<bool>,
+        show_message: Option<ShowMessageRequestClientCapabilities>,
+        show_document: Option<ShowDocumentClientCapabilities>,
+    ) -> Self {
+        Self {
+            work_done_progress,
+            show_message,
+            show_document,
+        }
+    }
+}
+
+/// General client capabilities.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneralClientCapabilities {
+    /// Client capability that signals how the client
+    /// handles stale requests (e.g. a request
+    /// for which the client will not process the response
+    /// anymore since the information is outdated).
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_request_support: Option<StaleRequestSupportOptions>,
     /// Client capabilities specific to regular expressions.
     ///
     /// @since 3.16.0
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regular_expressions: Option<RegularExpressionsClientCapabilities>,
-
     /// Client capabilities specific to the client's markdown parser.
     ///
     /// @since 3.16.0
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<MarkdownClientCapabilities>,
-
-    /// Client capability that signals how the client handles stale requests (e.g. a request for
-    /// which the client will not process the response anymore since the information is outdated).
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stale_request_support: Option<StaleRequestSupportClientCapabilities>,
-
     /// The position encodings supported by the client. Client and server
     /// have to agree on the same position encoding to ensure that offsets
     /// (e.g. character position in a line) are interpreted the same on both
-    /// side.
+    /// sides.
     ///
     /// To keep the protocol backwards compatible the following applies: if
     /// the value 'utf-16' is missing from the array of position encodings
@@ -1681,790 +13384,121 @@ pub struct GeneralClientCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_encodings: Option<Vec<PositionEncodingKind>>,
 }
+impl GeneralClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        stale_request_support: Option<StaleRequestSupportOptions>,
+        regular_expressions: Option<RegularExpressionsClientCapabilities>,
+        markdown: Option<MarkdownClientCapabilities>,
+        position_encodings: Option<Vec<PositionEncodingKind>>,
+    ) -> Self {
+        Self {
+            stale_request_support,
+            regular_expressions,
+            markdown,
+            position_encodings,
+        }
+    }
+}
 
-/// Client capability that signals how the client
-/// handles stale requests (e.g. a request
-/// for which the client will not process the response
-/// anymore since the information is outdated).
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFoldersServerCapabilities {
+    /// The server has support for workspace folders
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported: Option<bool>,
+    /// Whether the server wants to receive workspace folder
+    /// change notifications.
+    ///
+    /// If a string is provided the string is treated as an ID
+    /// under which the notification is registered on the client
+    /// side. The ID can be used to unregister for these events
+    /// using the `client/unregisterCapability` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_notifications: Option<ChangeNotifications>,
+}
+impl WorkspaceFoldersServerCapabilities {
+    #[must_use]
+    pub const fn new(
+        supported: Option<bool>,
+        change_notifications: Option<ChangeNotifications>,
+    ) -> Self {
+        Self {
+            supported,
+            change_notifications,
+        }
+    }
+}
+
+/// Options for notifications/requests for user operations on files.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOperationOptions {
+    /// The server is interested in receiving didCreateFiles notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_create: Option<FileOperationRegistrationOptions>,
+    /// The server is interested in receiving willCreateFiles requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_create: Option<FileOperationRegistrationOptions>,
+    /// The server is interested in receiving didRenameFiles notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_rename: Option<FileOperationRegistrationOptions>,
+    /// The server is interested in receiving willRenameFiles requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_rename: Option<FileOperationRegistrationOptions>,
+    /// The server is interested in receiving didDeleteFiles file notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_delete: Option<FileOperationRegistrationOptions>,
+    /// The server is interested in receiving willDeleteFiles file requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_delete: Option<FileOperationRegistrationOptions>,
+}
+impl FileOperationOptions {
+    #[must_use]
+    pub const fn new(
+        did_create: Option<FileOperationRegistrationOptions>,
+        will_create: Option<FileOperationRegistrationOptions>,
+        did_rename: Option<FileOperationRegistrationOptions>,
+        will_rename: Option<FileOperationRegistrationOptions>,
+        did_delete: Option<FileOperationRegistrationOptions>,
+        will_delete: Option<FileOperationRegistrationOptions>,
+    ) -> Self {
+        Self {
+            did_create,
+            will_create,
+            did_rename,
+            will_rename,
+            did_delete,
+            will_delete,
+        }
+    }
+}
+
+/// A notebook cell text document filter denotes a cell text
+/// document by different properties.
 ///
 /// @since 3.17.0
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
-pub struct StaleRequestSupportClientCapabilities {
-    /// The client will actively cancel the request.
-    pub cancel: bool,
-
-    /// The list of requests for which the client
-    /// will retry the request if it receives a
-    /// response with error code `ContentModified``
-    pub retry_on_content_modified: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegularExpressionsClientCapabilities {
-    /// The engine's name.
-    pub engine: String,
-
-    /// The engine's version
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarkdownClientCapabilities {
-    /// The name of the parser.
-    pub parser: String,
-
-    /// The version of the parser.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-
-    /// A list of HTML tags that the client allows / supports in
-    /// Markdown.
+pub struct NotebookCellTextDocumentFilter {
+    /// A filter that matches against the notebook
+    /// containing the notebook cell. If a string
+    /// value is provided it matches against the
+    /// notebook type. '*' matches every notebook.
+    pub notebook: Notebook,
+    /// A language id like `python`.
     ///
-    /// @since 3.17.0
+    /// Will be matched against the language id of the
+    /// notebook cell document. '*' matches every language.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_tags: Option<Vec<String>>,
+    pub language: Option<String>,
 }
-
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeResult {
-    /// The capabilities the language server provides.
-    pub capabilities: ServerCapabilities,
-
-    /// Information about the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_info: Option<ServerInfo>,
-
-    /// Unofficial UT8-offsets extension.
-    ///
-    /// See https://clangd.llvm.org/extensions.html#utf-8-offsets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg(feature = "proposed")]
-    pub offset_encoding: Option<String>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-pub struct ServerInfo {
-    /// The name of the server as defined by the server.
-    pub name: String,
-    /// The servers's version as defined by the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-pub struct InitializeError {
-    /// Indicates whether the client execute the following retry logic:
-    ///
-    /// - (1) show the message provided by the ResponseError to the user
-    /// - (2) user selects retry or cancel
-    /// - (3) if user selected retry the initialize method is sent again.
-    pub retry: bool,
-}
-
-// The server can signal the following capabilities:
-
-/// Defines how the host (editor) should sync document changes to the language server.
-#[derive(Eq, PartialEq, Clone, Copy, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct TextDocumentSyncKind(i32);
-lsp_enum! {
-impl TextDocumentSyncKind {
-    /// Documents should not be synced at all.
-    pub const NONE: TextDocumentSyncKind = TextDocumentSyncKind(0);
-
-    /// Documents are synced by always sending the full content of the document.
-    pub const FULL: TextDocumentSyncKind = TextDocumentSyncKind(1);
-
-    /// Documents are synced by sending the full content on open. After that only
-    /// incremental updates to the document are sent.
-    pub const INCREMENTAL: TextDocumentSyncKind = TextDocumentSyncKind(2);
-}
-}
-
-pub type ExecuteCommandClientCapabilities = DynamicRegistrationClientCapabilities;
-
-/// Execute command options.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-pub struct ExecuteCommandOptions {
-    /// The commands to be executed on the server
-    pub commands: Vec<String>,
-
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-/// Save options.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveOptions {
-    /// The client is supposed to include the content on save.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_text: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum TextDocumentSyncSaveOptions {
-    Supported(bool),
-    SaveOptions(SaveOptions),
-}
-
-impl From<SaveOptions> for TextDocumentSyncSaveOptions {
-    fn from(from: SaveOptions) -> Self {
-        Self::SaveOptions(from)
-    }
-}
-
-impl From<bool> for TextDocumentSyncSaveOptions {
-    fn from(from: bool) -> Self {
-        Self::Supported(from)
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentSyncOptions {
-    /// Open and close notifications are sent to the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_close: Option<bool>,
-
-    /// Change notifications are sent to the server. See TextDocumentSyncKind.None, TextDocumentSyncKind.Full
-    /// and TextDocumentSyncKindIncremental.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub change: Option<TextDocumentSyncKind>,
-
-    /// Will save notifications are sent to the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub will_save: Option<bool>,
-
-    /// Will save wait until requests are sent to the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub will_save_wait_until: Option<bool>,
-
-    /// Save notifications are sent to the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub save: Option<TextDocumentSyncSaveOptions>,
-}
-
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum OneOf<A, B> {
-    Left(A),
-    Right(B),
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum TextDocumentSyncCapability {
-    Kind(TextDocumentSyncKind),
-    Options(TextDocumentSyncOptions),
-}
-
-impl From<TextDocumentSyncOptions> for TextDocumentSyncCapability {
-    fn from(from: TextDocumentSyncOptions) -> Self {
-        Self::Options(from)
-    }
-}
-
-impl From<TextDocumentSyncKind> for TextDocumentSyncCapability {
-    fn from(from: TextDocumentSyncKind) -> Self {
-        Self::Kind(from)
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum ImplementationProviderCapability {
-    Simple(bool),
-    Options(StaticTextDocumentRegistrationOptions),
-}
-
-impl From<StaticTextDocumentRegistrationOptions> for ImplementationProviderCapability {
-    fn from(from: StaticTextDocumentRegistrationOptions) -> Self {
-        Self::Options(from)
-    }
-}
-
-impl From<bool> for ImplementationProviderCapability {
-    fn from(from: bool) -> Self {
-        Self::Simple(from)
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum TypeDefinitionProviderCapability {
-    Simple(bool),
-    Options(StaticTextDocumentRegistrationOptions),
-}
-
-impl From<StaticTextDocumentRegistrationOptions> for TypeDefinitionProviderCapability {
-    fn from(from: StaticTextDocumentRegistrationOptions) -> Self {
-        Self::Options(from)
-    }
-}
-
-impl From<bool> for TypeDefinitionProviderCapability {
-    fn from(from: bool) -> Self {
-        Self::Simple(from)
-    }
-}
-
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerCapabilities {
-    /// The position encoding the server picked from the encodings offered
-    /// by the client via the client capability `general.positionEncodings`.
-    ///
-    /// If the client didn't provide any position encodings the only valid
-    /// value that a server can return is 'utf-16'.
-    ///
-    /// If omitted it defaults to 'utf-16'.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub position_encoding: Option<PositionEncodingKind>,
-
-    /// Defines how text documents are synced.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_document_sync: Option<TextDocumentSyncCapability>,
-
-    /// Capabilities specific to `textDocument/selectionRange` requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection_range_provider: Option<SelectionRangeProviderCapability>,
-
-    /// The server provides hover support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hover_provider: Option<HoverProviderCapability>,
-
-    /// The server provides completion support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion_provider: Option<CompletionOptions>,
-
-    /// The server provides signature help support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature_help_provider: Option<SignatureHelpOptions>,
-
-    /// The server provides goto definition support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub definition_provider: Option<OneOf<bool, DefinitionOptions>>,
-
-    /// The server provides goto type definition support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub type_definition_provider: Option<TypeDefinitionProviderCapability>,
-
-    /// The server provides goto implementation support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub implementation_provider: Option<ImplementationProviderCapability>,
-
-    /// The server provides find references support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub references_provider: Option<OneOf<bool, ReferencesOptions>>,
-
-    /// The server provides document highlight support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_highlight_provider: Option<OneOf<bool, DocumentHighlightOptions>>,
-
-    /// The server provides document symbol support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_symbol_provider: Option<OneOf<bool, DocumentSymbolOptions>>,
-
-    /// The server provides workspace symbol support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_symbol_provider: Option<OneOf<bool, WorkspaceSymbolOptions>>,
-
-    /// The server provides code actions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_action_provider: Option<CodeActionProviderCapability>,
-
-    /// The server provides code lens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_lens_provider: Option<CodeLensOptions>,
-
-    /// The server provides document formatting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_formatting_provider: Option<OneOf<bool, DocumentFormattingOptions>>,
-
-    /// The server provides document range formatting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_range_formatting_provider: Option<OneOf<bool, DocumentRangeFormattingOptions>>,
-
-    /// The server provides document formatting on typing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_on_type_formatting_provider: Option<DocumentOnTypeFormattingOptions>,
-
-    /// The server provides rename support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rename_provider: Option<OneOf<bool, RenameOptions>>,
-
-    /// The server provides document link support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_link_provider: Option<DocumentLinkOptions>,
-
-    /// The server provides color provider support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_provider: Option<ColorProviderCapability>,
-
-    /// The server provides folding provider support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub folding_range_provider: Option<FoldingRangeProviderCapability>,
-
-    /// The server provides go to declaration support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub declaration_provider: Option<DeclarationCapability>,
-
-    /// The server provides execute command support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execute_command_provider: Option<ExecuteCommandOptions>,
-
-    /// Workspace specific server capabilities
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<WorkspaceServerCapabilities>,
-
-    /// Call hierarchy provider capabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_hierarchy_provider: Option<CallHierarchyServerCapability>,
-
-    /// Semantic tokens server capabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub semantic_tokens_provider: Option<SemanticTokensServerCapabilities>,
-
-    /// Whether server provides moniker support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub moniker_provider: Option<OneOf<bool, MonikerServerCapabilities>>,
-
-    /// The server provides linked editing range support.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub linked_editing_range_provider: Option<LinkedEditingRangeServerCapabilities>,
-
-    /// The server provides inline values.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inline_value_provider: Option<OneOf<bool, InlineValueServerCapabilities>>,
-
-    /// The server provides inlay hints.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inlay_hint_provider: Option<OneOf<bool, InlayHintServerCapabilities>>,
-
-    /// The server has support for pull model diagnostics.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostic_provider: Option<DiagnosticServerCapabilities>,
-
-    /// The server provides inline completions.
-    ///
-    /// @since 3.18.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg(feature = "proposed")]
-    pub inline_completion_provider: Option<OneOf<bool, InlineCompletionOptions>>,
-
-    /// Experimental server capabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<Value>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceServerCapabilities {
-    /// The server supports workspace folder.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_folders: Option<WorkspaceFoldersServerCapabilities>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_operations: Option<WorkspaceFileOperationsServerCapabilities>,
-}
-
-/// General parameters to to register for a capability.
-#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Registration {
-    /// The id used to register the request. The id can be used to deregister
-    /// the request again.
-    pub id: String,
-
-    /// The method / capability to register for.
-    pub method: String,
-
-    /// Options necessary for the registration.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub register_options: Option<Value>,
-}
-
-#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
-pub struct RegistrationParams {
-    pub registrations: Vec<Registration>,
-}
-
-/// Since most of the registration options require to specify a document selector there is a base
-/// interface that can be used.
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentRegistrationOptions {
-    /// A document selector to identify the scope of the registration. If set to null
-    /// the document selector provided on the client side will be used.
-    pub document_selector: Option<DocumentSelector>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum DeclarationCapability {
-    Simple(bool),
-    RegistrationOptions(DeclarationRegistrationOptions),
-    Options(DeclarationOptions),
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclarationRegistrationOptions {
-    #[serde(flatten)]
-    pub declaration_options: DeclarationOptions,
-
-    #[serde(flatten)]
-    pub text_document_registration_options: TextDocumentRegistrationOptions,
-
-    #[serde(flatten)]
-    pub static_registration_options: StaticRegistrationOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclarationOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StaticRegistrationOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-}
-
-#[derive(Debug, Default, Eq, PartialEq, Clone, Deserialize, Serialize, Copy)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkDoneProgressOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub work_done_progress: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentFormattingOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentRangeFormattingOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentSymbolOptions {
-    /// A human-readable string that is shown when multiple outlines trees are
-    /// shown for the same document.
-    ///
-    /// @since 3.16.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReferencesOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentHighlightOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceSymbolOptions {
-    #[serde(flatten)]
-    pub work_done_progress_options: WorkDoneProgressOptions,
-
-    /// The server provides support to resolve additional
-    /// information for a workspace symbol.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resolve_provider: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StaticTextDocumentRegistrationOptions {
-    /// A document selector to identify the scope of the registration. If set to null
-    /// the document selector provided on the client side will be used.
-    pub document_selector: Option<DocumentSelector>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-}
-
-/// General parameters to unregister a capability.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct Unregistration {
-    /// The id used to unregister the request or notification. Usually an id
-    /// provided during the register request.
-    pub id: String,
-
-    /// The method / capability to unregister for.
-    pub method: String,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct UnregistrationParams {
-    pub unregisterations: Vec<Unregistration>,
-}
-
-#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
-pub struct DidChangeConfigurationParams {
-    /// The actual changed settings
-    pub settings: Value,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidOpenTextDocumentParams {
-    /// The document that was opened.
-    pub text_document: TextDocumentItem,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidChangeTextDocumentParams {
-    /// The document that did change. The version number points
-    /// to the version after all provided content changes have
-    /// been applied.
-    pub text_document: VersionedTextDocumentIdentifier,
-    /// The actual content changes.
-    pub content_changes: Vec<TextDocumentContentChangeEvent>,
-}
-
-/// An event describing a change to a text document. If range and rangeLength are omitted
-/// the new text is considered to be the full content of the document.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentContentChangeEvent {
-    /// The range of the document that changed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub range: Option<Range>,
-
-    /// The length of the range that got replaced.
-    ///
-    /// Deprecated: Use range instead
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub range_length: Option<u32>,
-
-    /// The new text of the document.
-    pub text: String,
-}
-
-/// Describe options to be used when registering for text document change events.
-///
-/// Extends TextDocumentRegistrationOptions
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentChangeRegistrationOptions {
-    /// A document selector to identify the scope of the registration. If set to null
-    /// the document selector provided on the client side will be used.
-    pub document_selector: Option<DocumentSelector>,
-
-    /// How documents are synced to the server. See TextDocumentSyncKind.Full
-    /// and TextDocumentSyncKindIncremental.
-    pub sync_kind: i32,
-}
-
-/// The parameters send in a will save text document notification.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WillSaveTextDocumentParams {
-    /// The document that will be saved.
-    pub text_document: TextDocumentIdentifier,
-
-    /// The 'TextDocumentSaveReason'.
-    pub reason: TextDocumentSaveReason,
-}
-
-/// Represents reasons why a text document is saved.
-#[derive(Copy, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct TextDocumentSaveReason(i32);
-lsp_enum! {
-impl TextDocumentSaveReason {
-    /// Manually triggered, e.g. by the user pressing save, by starting debugging,
-    /// or by an API call.
-    pub const MANUAL: TextDocumentSaveReason = TextDocumentSaveReason(1);
-
-    /// Automatic after a delay.
-    pub const AFTER_DELAY: TextDocumentSaveReason = TextDocumentSaveReason(2);
-
-    /// When the editor lost focus.
-    pub const FOCUS_OUT: TextDocumentSaveReason = TextDocumentSaveReason(3);
-}
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidCloseTextDocumentParams {
-    /// The document that was closed.
-    pub text_document: TextDocumentIdentifier,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidSaveTextDocumentParams {
-    /// The document that was saved.
-    pub text_document: TextDocumentIdentifier,
-
-    /// Optional the content when saved. Depends on the includeText value
-    /// when the save notification was requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextDocumentSaveRegistrationOptions {
-    /// The client is supposed to include the content on save.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_text: Option<bool>,
-
-    #[serde(flatten)]
-    pub text_document_registration_options: TextDocumentRegistrationOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DidChangeWatchedFilesClientCapabilities {
-    /// Did change watched files notification supports dynamic registration.
-    /// Please note that the current protocol doesn't support static
-    /// configuration for file changes from the server side.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dynamic_registration: Option<bool>,
-
-    /// Whether the client has support for relative patterns
-    /// or not.
-    ///
-    /// @since 3.17.0
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relative_pattern_support: Option<bool>,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct DidChangeWatchedFilesParams {
-    /// The actual file events.
-    pub changes: Vec<FileEvent>,
-}
-
-/// The file event type.
-#[derive(Eq, PartialEq, Hash, Copy, Clone, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct FileChangeType(i32);
-lsp_enum! {
-impl FileChangeType {
-    /// The file got created.
-    pub const CREATED: FileChangeType = FileChangeType(1);
-
-    /// The file got changed.
-    pub const CHANGED: FileChangeType = FileChangeType(2);
-
-    /// The file got deleted.
-    pub const DELETED: FileChangeType = FileChangeType(3);
-}
-}
-
-/// An event describing a file change.
-#[derive(Debug, Eq, Hash, PartialEq, Clone, Deserialize, Serialize)]
-pub struct FileEvent {
-    /// The file's URI.
-    pub uri: Url,
-
-    /// The change type.
-    #[serde(rename = "type")]
-    pub typ: FileChangeType,
-}
-
-impl FileEvent {
-    pub fn new(uri: Url, typ: FileChangeType) -> FileEvent {
-        FileEvent { uri, typ }
-    }
-}
-
-/// Describe options to be used when registered for text document change events.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Deserialize, Serialize)]
-pub struct DidChangeWatchedFilesRegistrationOptions {
-    /// The watchers to register.
-    pub watchers: Vec<FileSystemWatcher>,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSystemWatcher {
-    /// The glob pattern to watch. See {@link GlobPattern glob pattern}
-    /// for more detail.
-    ///
-    /// @since 3.17.0 support for relative patterns.
-    pub glob_pattern: GlobPattern,
-
-    /// The kind of events of interest. If omitted it defaults to WatchKind.Create |
-    /// WatchKind.Change | WatchKind.Delete which is 7.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<WatchKind>,
-}
-
-/// The glob pattern. Either a string pattern or a relative pattern.
-///
-/// @since 3.17.0
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum GlobPattern {
-    String(Pattern),
-    Relative(RelativePattern),
-}
-
-impl From<Pattern> for GlobPattern {
-    #[inline]
-    fn from(from: Pattern) -> Self {
-        Self::String(from)
-    }
-}
-
-impl From<RelativePattern> for GlobPattern {
-    #[inline]
-    fn from(from: RelativePattern) -> Self {
-        Self::Relative(from)
+impl NotebookCellTextDocumentFilter {
+    #[must_use]
+    pub const fn new(notebook: Notebook, language: Option<String>) -> Self {
+        Self { notebook, language }
     }
 }
 
@@ -2473,419 +13507,2356 @@ impl From<RelativePattern> for GlobPattern {
 /// folder root, but it can be another absolute URI as well.
 ///
 /// @since 3.17.0
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct RelativePattern {
     /// A workspace folder or a base URI to which this pattern will be matched
     /// against relatively.
-    pub base_uri: OneOf<WorkspaceFolder, Url>,
-
-    /// The actual glob pattern.
+    pub base_uri: BaseUri,
+    /// The actual glob pattern;
     pub pattern: Pattern,
 }
+impl RelativePattern {
+    #[must_use]
+    pub const fn new(base_uri: BaseUri, pattern: Pattern) -> Self {
+        Self { base_uri, pattern }
+    }
+}
 
-/// The glob pattern to watch relative to the base path. Glob patterns can have
-/// the following syntax:
-/// - `*` to match one or more characters in a path segment
-/// - `?` to match on one character in a path segment
-/// - `**` to match any number of path segments, including none
-/// - `{}` to group conditions (e.g. `**​/*.{ts,js}` matches all TypeScript
-///   and JavaScript files)
-/// - `[]` to declare a range of characters to match in a path segment
-///   (e.g., `example.[0-9]` to match on `example.0`, `example.1`, …)
-/// - `[!...]` to negate a range of characters to match in a path segment
-///   (e.g., `example.[!0-9]` to match on `example.a`, `example.b`,
-///   but not `example.0`)
+/// A notebook document filter where `notebookType` is required field.
 ///
-/// @since 3.17.0
-pub type Pattern = String;
-
-bitflags! {
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
-pub struct WatchKind: u8 {
-    /// Interested in create events.
-    const Create = 1;
-    /// Interested in change events
-    const Change = 2;
-    /// Interested in delete events
-    const Delete = 4;
-}
-}
-
-impl<'de> serde::Deserialize<'de> for WatchKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let i = u8::deserialize(deserializer)?;
-        WatchKind::from_bits(i).ok_or_else(|| {
-            D::Error::invalid_value(de::Unexpected::Unsigned(u64::from(i)), &"Unknown flag")
-        })
-    }
-}
-
-impl serde::Serialize for WatchKind {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u8(self.bits())
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct PublishDiagnosticsParams {
-    /// The URI for which diagnostic information is reported.
-    pub uri: Url,
-
-    /// An array of diagnostic information items.
-    pub diagnostics: Vec<Diagnostic>,
-
-    /// Optional the version number of the document the diagnostics are published for.
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentFilterNotebookType {
+    /// The type of the enclosing notebook.
+    pub notebook_type: String,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<i32>,
+    pub scheme: Option<String>,
+    /// A glob pattern.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<GlobPattern>,
 }
-
-impl PublishDiagnosticsParams {
-    pub fn new(
-        uri: Url,
-        diagnostics: Vec<Diagnostic>,
-        version: Option<i32>,
-    ) -> PublishDiagnosticsParams {
-        PublishDiagnosticsParams {
-            uri,
-            diagnostics,
-            version,
+impl NotebookDocumentFilterNotebookType {
+    #[must_use]
+    pub const fn new(
+        notebook_type: String,
+        scheme: Option<String>,
+        pattern: Option<GlobPattern>,
+    ) -> Self {
+        Self {
+            notebook_type,
+            scheme,
+            pattern,
         }
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize, Clone)]
-#[serde(untagged)]
-pub enum Documentation {
-    String(String),
-    MarkupContent(MarkupContent),
-}
-
-/// MarkedString can be used to render human readable text. It is either a
-/// markdown string or a code-block that provides a language and a code snippet.
-/// The language identifier is semantically equal to the optional language
-/// identifier in fenced code blocks in GitHub issues.
+/// A notebook document filter where `scheme` is required field.
 ///
-/// The pair of a language and a value is an equivalent to markdown:
-///
-/// <pre><code>```${language}
-/// ${value}
-/// ```</code></pre>
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum MarkedString {
-    String(String),
-    LanguageString(LanguageString),
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct LanguageString {
-    pub language: String,
-    pub value: String,
-}
-
-impl MarkedString {
-    pub fn from_markdown(markdown: String) -> MarkedString {
-        MarkedString::String(markdown)
-    }
-
-    pub fn from_language_code(language: String, code_block: String) -> MarkedString {
-        MarkedString::LanguageString(LanguageString {
-            language,
-            value: code_block,
-        })
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct GotoDefinitionParams {
-    #[serde(flatten)]
-    pub text_document_position_params: TextDocumentPositionParams,
-
-    #[serde(flatten)]
-    pub work_done_progress_params: WorkDoneProgressParams,
-
-    #[serde(flatten)]
-    pub partial_result_params: PartialResultParams,
+pub struct NotebookDocumentFilterScheme {
+    /// The type of the enclosing notebook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook_type: Option<String>,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
+    pub scheme: String,
+    /// A glob pattern.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<GlobPattern>,
 }
-
-/// GotoDefinition response can be single location, or multiple Locations or a link.
-#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
-#[serde(untagged)]
-pub enum GotoDefinitionResponse {
-    Scalar(Location),
-    Array(Vec<Location>),
-    Link(Vec<LocationLink>),
-}
-
-impl From<Location> for GotoDefinitionResponse {
-    fn from(location: Location) -> Self {
-        GotoDefinitionResponse::Scalar(location)
+impl NotebookDocumentFilterScheme {
+    #[must_use]
+    pub const fn new(
+        notebook_type: Option<String>,
+        scheme: String,
+        pattern: Option<GlobPattern>,
+    ) -> Self {
+        Self {
+            notebook_type,
+            scheme,
+            pattern,
+        }
     }
 }
 
-impl From<Vec<Location>> for GotoDefinitionResponse {
-    fn from(locations: Vec<Location>) -> Self {
-        GotoDefinitionResponse::Array(locations)
+/// A notebook document filter where `pattern` is required field.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentFilterPattern {
+    /// The type of the enclosing notebook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook_type: Option<String>,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// A glob pattern.
+    pub pattern: GlobPattern,
+}
+impl NotebookDocumentFilterPattern {
+    #[must_use]
+    pub const fn new(
+        notebook_type: Option<String>,
+        scheme: Option<String>,
+        pattern: GlobPattern,
+    ) -> Self {
+        Self {
+            notebook_type,
+            scheme,
+            pattern,
+        }
     }
 }
 
-impl From<Vec<LocationLink>> for GotoDefinitionResponse {
-    fn from(locations: Vec<LocationLink>) -> Self {
-        GotoDefinitionResponse::Link(locations)
+/// A change describing how to move a `NotebookCell`
+/// array from state S to S'.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookCellArrayChange {
+    /// The start oftest of the cell that changed.
+    pub start: u32,
+    /// The deleted cells
+    pub delete_count: u32,
+    /// The new cells, if any
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Vec<NotebookCell>>,
+}
+impl NotebookCellArrayChange {
+    #[must_use]
+    pub const fn new(start: u32, delete_count: u32, cells: Option<Vec<NotebookCell>>) -> Self {
+        Self {
+            start,
+            delete_count,
+            cells,
+        }
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Default, Deserialize, Serialize)]
-pub struct ExecuteCommandParams {
-    /// The identifier of the actual command handler.
-    pub command: String,
-    /// Arguments that the command should be invoked with.
-    #[serde(default)]
-    pub arguments: Vec<Value>,
-
-    #[serde(flatten)]
-    pub work_done_progress_params: WorkDoneProgressParams,
-}
-
-/// Execute command registration options.
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
-pub struct ExecuteCommandRegistrationOptions {
-    /// The commands to be executed on the server
-    pub commands: Vec<String>,
-
-    #[serde(flatten)]
-    pub execute_command_options: ExecuteCommandOptions,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct ApplyWorkspaceEditParams {
-    /// An optional label of the workspace edit. This label is
-    /// presented in the user interface for example on an undo
-    /// stack to undo the workspace edit.
+pub struct WorkspaceEditClientCapabilities {
+    /// The client supports versioned document changes in `WorkspaceEdit`s
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-
-    /// The edits to apply.
-    pub edit: WorkspaceEdit,
+    pub document_changes: Option<bool>,
+    /// The resource operations the client supports. Clients should at least
+    /// support 'create', 'rename' and 'delete' files and folders.
+    ///
+    /// @since 3.13.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_operations: Option<Vec<ResourceOperationKind>>,
+    /// The failure handling strategy of a client if applying the workspace edit
+    /// fails.
+    ///
+    /// @since 3.13.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_handling: Option<FailureHandlingKind>,
+    /// Whether the client normalizes line endings to the client specific
+    /// setting.
+    /// If set to `true` the client will normalize line ending characters
+    /// in a workspace edit to the client-specified new line
+    /// character.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalizes_line_endings: Option<bool>,
+    /// Whether the client in general supports change annotations on text edits,
+    /// create file, rename file and delete file changes.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_annotation_support: Option<ChangeAnnotationsSupportOptions>,
+    /// Whether the client supports `WorkspaceEditMetadata` in `WorkspaceEdit`s.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_support: Option<bool>,
+    /// Whether the client supports snippets as text edits.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_edit_support: Option<bool>,
+}
+impl WorkspaceEditClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        document_changes: Option<bool>,
+        resource_operations: Option<Vec<ResourceOperationKind>>,
+        failure_handling: Option<FailureHandlingKind>,
+        normalizes_line_endings: Option<bool>,
+        change_annotation_support: Option<ChangeAnnotationsSupportOptions>,
+        metadata_support: Option<bool>,
+        snippet_edit_support: Option<bool>,
+    ) -> Self {
+        Self {
+            document_changes,
+            resource_operations,
+            failure_handling,
+            normalizes_line_endings,
+            change_annotation_support,
+            metadata_support,
+            snippet_edit_support,
+        }
+    }
 }
 
-#[derive(Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
 #[serde(rename_all = "camelCase")]
-pub struct ApplyWorkspaceEditResponse {
-    /// Indicates whether the edit was applied or not.
-    pub applied: bool,
-
-    /// An optional textual description for why the edit was not applied.
-    /// This may be used may be used by the server for diagnostic
-    /// logging or to provide a suitable error for a request that
-    /// triggered the edit
+pub struct DidChangeConfigurationClientCapabilities {
+    /// Did change configuration notification supports dynamic registration.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_reason: Option<String>,
-
-    /// Depending on the client's failure handling strategy `failedChange` might
-    /// contain the index of the change that failed. This property is only available
-    /// if the client signals a `failureHandlingStrategy` in its client capabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failed_change: Option<u32>,
+    pub dynamic_registration: Option<bool>,
+}
+impl DidChangeConfigurationClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
 }
 
-/// Describes the content type that a client supports in various
-/// result literals like `Hover`, `ParameterInfo` or `CompletionItem`.
-///
-/// Please note that `MarkupKinds` must not start with a `$`. This kinds
-/// are reserved for internal usage.
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize, Clone)]
-#[serde(rename_all = "lowercase")]
-pub enum MarkupKind {
-    /// Plain text is supported as a content format
-    PlainText,
-    /// Markdown is supported as a content format
-    Markdown,
-}
-
-/// A `MarkupContent` literal represents a string value which content can be represented in different formats.
-/// Currently `plaintext` and `markdown` are supported formats. A `MarkupContent` is usually used in
-/// documentation properties of result literals like `CompletionItem` or `SignatureInformation`.
-/// If the format is `markdown` the content should follow the [GitHub Flavored Markdown Specification](https://github.github.com/gfm/).
-///
-/// Here is an example how such a string can be constructed using JavaScript / TypeScript:
-///
-/// ```ignore
-/// let markdown: MarkupContent = {
-///     kind: MarkupKind::Markdown,
-///     value: [
-///         "# Header",
-///         "Some text",
-///         "```typescript",
-///         "someCode();",
-///         "```"
-///     ]
-///     .join("\n"),
-/// };
-/// ```
-///
-/// Please *Note* that clients might sanitize the return markdown. A client could decide to
-/// remove HTML from the markdown to avoid script execution.
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize, Clone)]
-pub struct MarkupContent {
-    pub kind: MarkupKind,
-    pub value: String,
-}
-
-/// A parameter literal used to pass a partial result token.
-#[derive(Debug, Eq, PartialEq, Default, Deserialize, Serialize, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
 #[serde(rename_all = "camelCase")]
-pub struct PartialResultParams {
+pub struct DidChangeWatchedFilesClientCapabilities {
+    /// Did change watched files notification supports dynamic registration. Please note
+    /// that the current protocol doesn't support static configuration for file changes
+    /// from the server side.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub partial_result_token: Option<ProgressToken>,
+    pub dynamic_registration: Option<bool>,
+    /// Whether the client has support for [relative pattern][RelativePattern]
+    /// or not.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_pattern_support: Option<bool>,
+}
+impl DidChangeWatchedFilesClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        relative_pattern_support: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            relative_pattern_support,
+        }
+    }
 }
 
-/// Symbol tags are extra annotations that tweak the rendering of a symbol.
+/// Client capabilities for a [`WorkspaceSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbolClientCapabilities {
+    /// Symbol request supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Specific capabilities for the `SymbolKind` in the `workspace/symbol` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_kind: Option<ClientSymbolKindOptions>,
+    /// The client supports tags on `SymbolInformation`.
+    /// Clients supporting tags have to handle unknown tags gracefully.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_support: Option<ClientSymbolTagOptions>,
+    /// The client support partial workspace symbols. The client will send the
+    /// request `workspaceSymbol/resolve` to the server to resolve additional
+    /// properties.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_support: Option<ClientSymbolResolveOptions>,
+}
+impl WorkspaceSymbolClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        symbol_kind: Option<ClientSymbolKindOptions>,
+        tag_support: Option<ClientSymbolTagOptions>,
+        resolve_support: Option<ClientSymbolResolveOptions>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            symbol_kind,
+            tag_support,
+            resolve_support,
+        }
+    }
+}
+
+/// The client capabilities of a [`ExecuteCommandRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteCommandClientCapabilities {
+    /// Execute command supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl ExecuteCommandClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from
+    /// the server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// semantic tokens currently shown. It should be used with absolute care
+    /// and is useful for situation where a server for example detects a project
+    /// wide change that requires such a calculation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl SemanticTokensWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLensWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from the
+    /// server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// code lenses currently shown. It should be used with absolute care and is
+    /// useful for situation where a server for example detect a project wide
+    /// change that requires such a calculation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl CodeLensWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
+
+/// Capabilities relating to events from file operations by the user in the client.
+///
+/// These events do not come from the file system, they come from user operations
+/// like renaming a file in the UI.
 ///
 /// @since 3.16.0
-#[derive(Eq, PartialEq, Clone, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct SymbolTag(i32);
-lsp_enum! {
-impl SymbolTag {
-    /// Render a symbol as obsolete, usually using a strike-out.
-    pub const DEPRECATED: SymbolTag = SymbolTag(1);
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOperationClientCapabilities {
+    /// Whether the client supports dynamic registration for file requests/notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client has support for sending didCreateFiles notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_create: Option<bool>,
+    /// The client has support for sending willCreateFiles requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_create: Option<bool>,
+    /// The client has support for sending didRenameFiles notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_rename: Option<bool>,
+    /// The client has support for sending willRenameFiles requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_rename: Option<bool>,
+    /// The client has support for sending didDeleteFiles notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_delete: Option<bool>,
+    /// The client has support for sending willDeleteFiles requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_delete: Option<bool>,
 }
+impl FileOperationClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        did_create: Option<bool>,
+        will_create: Option<bool>,
+        did_rename: Option<bool>,
+        will_rename: Option<bool>,
+        did_delete: Option<bool>,
+        will_delete: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            did_create,
+            will_create,
+            did_rename,
+            will_rename,
+            did_delete,
+            will_delete,
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use serde::{Deserialize, Serialize};
+/// Client workspace capabilities specific to inline values.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from the
+    /// server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// inline values currently shown. It should be used with absolute care and is
+    /// useful for situation where a server for example detects a project wide
+    /// change that requires such a calculation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl InlineValueWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
 
-    use super::*;
+/// Client workspace capabilities specific to inlay hints.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from
+    /// the server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// inlay hints currently shown. It should be used with absolute care and
+    /// is useful for situation where a server for example detects a project wide
+    /// change that requires such a calculation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl InlayHintWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
 
-    pub(crate) fn test_serialization<SER>(ms: &SER, expected: &str)
+/// Workspace client capabilities specific to diagnostic pull requests.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from
+    /// the server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// pulled diagnostics currently shown. It should be used with absolute care and
+    /// is useful for situation where a server for example detects a project wide
+    /// change that requires such a calculation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl DiagnosticWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
+
+/// Client workspace capabilities specific to folding ranges
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeWorkspaceClientCapabilities {
+    /// Whether the client implementation supports a refresh request sent from the
+    /// server to the client.
+    ///
+    /// Note that this event is global and will force the client to refresh all
+    /// folding ranges currently shown. It should be used with absolute care and is
+    /// useful for situation where a server for example detects a project wide
+    /// change that requires such a calculation.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+impl FoldingRangeWorkspaceClientCapabilities {
+    #[must_use]
+    pub const fn new(refresh_support: Option<bool>) -> Self {
+        Self { refresh_support }
+    }
+}
+
+/// Client capabilities for a text document content provider.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentContentClientCapabilities {
+    /// Text document content provider supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl TextDocumentContentClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentSyncClientCapabilities {
+    /// Whether text document synchronization supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports sending will save notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_save: Option<bool>,
+    /// The client supports sending a will save request and
+    /// waits for a response providing text edits which will
+    /// be applied to the document before it is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_save_wait_until: Option<bool>,
+    /// The client supports did save notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_save: Option<bool>,
+}
+impl TextDocumentSyncClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        will_save: Option<bool>,
+        will_save_wait_until: Option<bool>,
+        did_save: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            will_save,
+            will_save_wait_until,
+            did_save,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentFilterClientCapabilities {
+    /// The client supports Relative Patterns.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_pattern_support: Option<bool>,
+}
+impl TextDocumentFilterClientCapabilities {
+    #[must_use]
+    pub const fn new(relative_pattern_support: Option<bool>) -> Self {
+        Self {
+            relative_pattern_support,
+        }
+    }
+}
+
+/// Completion client capabilities
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionClientCapabilities {
+    /// Whether completion supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports the following `CompletionItem` specific
+    /// capabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_item: Option<ClientCompletionItemOptions>,
+    /// The client supports the following completion item kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_item_kind: Option<ClientCompletionItemOptionsKind>,
+    /// Defines how the client handles whitespace and indentation
+    /// when accepting a completion item that uses multi line
+    /// text in either `insertText` or `textEdit`.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_mode: Option<InsertTextMode>,
+    /// The client supports to send additional context information for a
+    /// `textDocument/completion` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_support: Option<bool>,
+    /// The client supports the following `CompletionList` specific
+    /// capabilities.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_list: Option<CompletionListCapabilities>,
+}
+impl CompletionClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        completion_item: Option<ClientCompletionItemOptions>,
+        completion_item_kind: Option<ClientCompletionItemOptionsKind>,
+        insert_text_mode: Option<InsertTextMode>,
+        context_support: Option<bool>,
+        completion_list: Option<CompletionListCapabilities>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            completion_item,
+            completion_item_kind,
+            insert_text_mode,
+            context_support,
+            completion_list,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverClientCapabilities {
+    /// Whether hover supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Client supports the following content formats for the content
+    /// property. The order describes the preferred format of the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_format: Option<Vec<MarkupKind>>,
+}
+impl HoverClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        content_format: Option<Vec<MarkupKind>>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            content_format,
+        }
+    }
+}
+
+/// Client Capabilities for a [`SignatureHelpRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpClientCapabilities {
+    /// Whether signature help supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports the following `SignatureInformation`
+    /// specific properties.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_information: Option<ClientSignatureInformationOptions>,
+    /// The client supports to send additional context information for a
+    /// `textDocument/signatureHelp` request. A client that opts into
+    /// contextSupport will also support the `retriggerCharacters` on
+    /// `SignatureHelpOptions`.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_support: Option<bool>,
+}
+impl SignatureHelpClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        signature_information: Option<ClientSignatureInformationOptions>,
+        context_support: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            signature_information,
+            context_support,
+        }
+    }
+}
+
+/// @since 3.14.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarationClientCapabilities {
+    /// Whether declaration supports dynamic registration. If this is set to `true`
+    /// the client supports the new `DeclarationRegistrationOptions` return value
+    /// for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports additional metadata in the form of declaration links.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_support: Option<bool>,
+}
+impl DeclarationClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, link_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            link_support,
+        }
+    }
+}
+
+/// Client Capabilities for a [`DefinitionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionClientCapabilities {
+    /// Whether definition supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports additional metadata in the form of definition links.
+    ///
+    /// @since 3.14.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_support: Option<bool>,
+}
+impl DefinitionClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, link_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            link_support,
+        }
+    }
+}
+
+/// Since 3.6.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDefinitionClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `TypeDefinitionRegistrationOptions` return value
+    /// for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports additional metadata in the form of definition links.
+    ///
+    /// Since 3.14.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_support: Option<bool>,
+}
+impl TypeDefinitionClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, link_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            link_support,
+        }
+    }
+}
+
+/// @since 3.6.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplementationClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `ImplementationRegistrationOptions` return value
+    /// for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports additional metadata in the form of definition links.
+    ///
+    /// @since 3.14.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_support: Option<bool>,
+}
+impl ImplementationClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, link_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            link_support,
+        }
+    }
+}
+
+/// Client Capabilities for a [`ReferencesRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceClientCapabilities {
+    /// Whether references supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl ReferenceClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client Capabilities for a [`DocumentHighlightRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlightClientCapabilities {
+    /// Whether document highlight supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl DocumentHighlightClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client Capabilities for a [`DocumentSymbolRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbolClientCapabilities {
+    /// Whether document symbol supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Specific capabilities for the `SymbolKind` in the
+    /// `textDocument/documentSymbol` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_kind: Option<ClientSymbolKindOptions>,
+    /// The client supports hierarchical document symbols.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hierarchical_document_symbol_support: Option<bool>,
+    /// The client supports tags on `SymbolInformation`. Tags are supported on
+    /// `DocumentSymbol` if `hierarchicalDocumentSymbolSupport` is set to true.
+    /// Clients supporting tags have to handle unknown tags gracefully.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_support: Option<ClientSymbolTagOptions>,
+    /// The client supports an additional label presented in the UI when
+    /// registering a document symbol provider.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_support: Option<bool>,
+}
+impl DocumentSymbolClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        symbol_kind: Option<ClientSymbolKindOptions>,
+        hierarchical_document_symbol_support: Option<bool>,
+        tag_support: Option<ClientSymbolTagOptions>,
+        label_support: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            symbol_kind,
+            hierarchical_document_symbol_support,
+            tag_support,
+            label_support,
+        }
+    }
+}
+
+/// The Client Capabilities of a [`CodeActionRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionClientCapabilities {
+    /// Whether code action supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client support code action literals of type `CodeAction` as a valid
+    /// response of the `textDocument/codeAction` request. If the property is not
+    /// set the request can only return `Command` literals.
+    ///
+    /// @since 3.8.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_action_literal_support: Option<ClientCodeActionLiteralOptions>,
+    /// Whether code action supports the `isPreferred` property.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_preferred_support: Option<bool>,
+    /// Whether code action supports the `disabled` property.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_support: Option<bool>,
+    /// Whether code action supports the `data` property which is
+    /// preserved between a `textDocument/codeAction` and a
+    /// `codeAction/resolve` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_support: Option<bool>,
+    /// Whether the client supports resolving additional code action
+    /// properties via a separate `codeAction/resolve` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_support: Option<ClientCodeActionResolveOptions>,
+    /// Whether the client honors the change annotations in
+    /// text edits and resource operations returned via the
+    /// `CodeAction#edit` property by for example presenting
+    /// the workspace edit in the user interface and asking
+    /// for confirmation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honors_change_annotations: Option<bool>,
+    /// Whether the client supports documentation for a class of
+    /// code actions.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation_support: Option<bool>,
+    /// Client supports the tag property on a code action. Clients
+    /// supporting tags have to handle unknown tags gracefully.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_support: Option<CodeActionTagOptions>,
+}
+impl CodeActionClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        code_action_literal_support: Option<ClientCodeActionLiteralOptions>,
+        is_preferred_support: Option<bool>,
+        disabled_support: Option<bool>,
+        data_support: Option<bool>,
+        resolve_support: Option<ClientCodeActionResolveOptions>,
+        honors_change_annotations: Option<bool>,
+        documentation_support: Option<bool>,
+        tag_support: Option<CodeActionTagOptions>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            code_action_literal_support,
+            is_preferred_support,
+            disabled_support,
+            data_support,
+            resolve_support,
+            honors_change_annotations,
+            documentation_support,
+            tag_support,
+        }
+    }
+}
+
+/// The client capabilities  of a [`CodeLensRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeLensClientCapabilities {
+    /// Whether code lens supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Whether the client supports resolving additional code lens
+    /// properties via a separate `codeLens/resolve` request.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_support: Option<ClientCodeLensResolveOptions>,
+}
+impl CodeLensClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        resolve_support: Option<ClientCodeLensResolveOptions>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            resolve_support,
+        }
+    }
+}
+
+/// The client capabilities of a [`DocumentLinkRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLinkClientCapabilities {
+    /// Whether document link supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Whether the client supports the `tooltip` property on `DocumentLink`.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip_support: Option<bool>,
+}
+impl DocumentLinkClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, tooltip_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            tooltip_support,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentColorClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `DocumentColorRegistrationOptions` return value
+    /// for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl DocumentColorClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client capabilities of a [`DocumentFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingClientCapabilities {
+    /// Whether formatting supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl DocumentFormattingClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client capabilities of a [`DocumentRangeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangeFormattingClientCapabilities {
+    /// Whether range formatting supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Whether the client supports formatting multiple ranges at once.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranges_support: Option<bool>,
+}
+impl DocumentRangeFormattingClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>, ranges_support: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+            ranges_support,
+        }
+    }
+}
+
+/// Client capabilities of a [`DocumentOnTypeFormattingRequest`].
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentOnTypeFormattingClientCapabilities {
+    /// Whether on type formatting supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl DocumentOnTypeFormattingClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameClientCapabilities {
+    /// Whether rename supports dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Client supports testing for validity of rename operations
+    /// before execution.
+    ///
+    /// @since 3.12.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_support: Option<bool>,
+    /// Client supports the default behavior result.
+    ///
+    /// The value indicates the default behavior used by the
+    /// client.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_support_default_behavior: Option<PrepareSupportDefaultBehavior>,
+    /// Whether the client honors the change annotations in
+    /// text edits and resource operations returned via the
+    /// rename request's workspace edit by for example presenting
+    /// the workspace edit in the user interface and asking
+    /// for confirmation.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honors_change_annotations: Option<bool>,
+}
+impl RenameClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        prepare_support: Option<bool>,
+        prepare_support_default_behavior: Option<PrepareSupportDefaultBehavior>,
+        honors_change_annotations: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            prepare_support,
+            prepare_support_default_behavior,
+            honors_change_annotations,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeClientCapabilities {
+    /// Whether implementation supports dynamic registration for folding range
+    /// providers. If this is set to `true` the client supports the new
+    /// `FoldingRangeRegistrationOptions` return value for the corresponding
+    /// server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The maximum number of folding ranges that the client prefers to receive
+    /// per document. The value serves as a hint, servers are free to follow the
+    /// limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_limit: Option<u32>,
+    /// If set, the client signals that it only supports folding complete lines.
+    /// If set, client will ignore specified `startCharacter` and `endCharacter`
+    /// properties in a FoldingRange.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_folding_only: Option<bool>,
+    /// Specific options for the folding range kind.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folding_range_kind: Option<ClientFoldingRangeKindOptions>,
+    /// Specific options for the folding range.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folding_range: Option<ClientFoldingRangeOptions>,
+}
+impl FoldingRangeClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        range_limit: Option<u32>,
+        line_folding_only: Option<bool>,
+        folding_range_kind: Option<ClientFoldingRangeKindOptions>,
+        folding_range: Option<ClientFoldingRangeOptions>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            range_limit,
+            line_folding_only,
+            folding_range_kind,
+            folding_range,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRangeClientCapabilities {
+    /// Whether implementation supports dynamic registration for selection range providers. If this is set to `true`
+    /// the client supports the new `SelectionRangeRegistrationOptions` return value for the corresponding server
+    /// capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl SelectionRangeClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// The publish diagnostic client capabilities.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishDiagnosticsClientCapabilities {
+    /// Whether the client interprets the version property of the
+    /// `textDocument/publishDiagnostics` notification's parameter.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_support: Option<bool>,
+    #[serde(flatten)]
+    pub diagnostics_capabilities: DiagnosticsCapabilities,
+}
+impl PublishDiagnosticsClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        version_support: Option<bool>,
+        diagnostics_capabilities: DiagnosticsCapabilities,
+    ) -> Self {
+        Self {
+            version_support,
+            diagnostics_capabilities,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct CallHierarchyClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl CallHierarchyClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Which requests the client supports and might send to the server
+    /// depending on the server's capability. Please note that clients might not
+    /// show semantic tokens or degrade some of the user experience if a range
+    /// or full request is advertised by the client but not provided by the
+    /// server. If for example the client capability `requests.full` and
+    /// `request.range` are both set to true but the server only provides a
+    /// range provider the client might not render a minimap correctly or might
+    /// even decide to not show any semantic tokens at all.
+    pub requests: ClientSemanticTokensRequestOptions,
+    /// The token types that the client supports.
+    pub token_types: Vec<String>,
+    /// The token modifiers that the client supports.
+    pub token_modifiers: Vec<String>,
+    /// The token formats the clients supports.
+    pub formats: Vec<TokenFormat>,
+    /// Whether the client supports tokens that can overlap each other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlapping_token_support: Option<bool>,
+    /// Whether the client supports tokens that can span multiple lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiline_token_support: Option<bool>,
+    /// Whether the client allows the server to actively cancel a
+    /// semantic token request, e.g. supports returning
+    /// LSPErrorCodes.ServerCancelled. If a server does the client
+    /// needs to retrigger the request.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_cancel_support: Option<bool>,
+    /// Whether the client uses semantic tokens to augment existing
+    /// syntax tokens. If set to `true` client side created syntax
+    /// tokens and semantic tokens are both used for colorization. If
+    /// set to `false` the client only uses the returned semantic tokens
+    /// for colorization.
+    ///
+    /// If the value is `undefined` then the client behavior is not
+    /// specified.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub augments_syntax_tokens: Option<bool>,
+}
+impl SemanticTokensClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        requests: ClientSemanticTokensRequestOptions,
+        token_types: Vec<String>,
+        token_modifiers: Vec<String>,
+        formats: Vec<TokenFormat>,
+        overlapping_token_support: Option<bool>,
+        multiline_token_support: Option<bool>,
+        server_cancel_support: Option<bool>,
+        augments_syntax_tokens: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            requests,
+            token_types,
+            token_modifiers,
+            formats,
+            overlapping_token_support,
+            multiline_token_support,
+            server_cancel_support,
+            augments_syntax_tokens,
+        }
+    }
+}
+
+/// Client capabilities for the linked editing range request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEditingRangeClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl LinkedEditingRangeClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client capabilities specific to the moniker request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct MonikerClientCapabilities {
+    /// Whether moniker supports dynamic registration. If this is set to `true`
+    /// the client supports the new `MonikerRegistrationOptions` return value
+    /// for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl MonikerClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchyClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl TypeHierarchyClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Client capabilities specific to inline values.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineValueClientCapabilities {
+    /// Whether implementation supports dynamic registration for inline value providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl InlineValueClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Inlay hint client capabilities.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintClientCapabilities {
+    /// Whether inlay hints support dynamic registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Indicates which properties a client can resolve lazily on an inlay
+    /// hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_support: Option<ClientInlayHintResolveOptions>,
+}
+impl InlayHintClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        resolve_support: Option<ClientInlayHintResolveOptions>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            resolve_support,
+        }
+    }
+}
+
+/// Client capabilities specific to diagnostic pull requests.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is set to `true`
+    /// the client supports the new `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Whether the clients supports related documents for document diagnostic pulls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_document_support: Option<bool>,
+    /// Whether the client supports `MarkupContent` in diagnostic messages.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markup_message_support: Option<bool>,
+    #[serde(flatten)]
+    pub diagnostics_capabilities: DiagnosticsCapabilities,
+}
+impl DiagnosticClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        related_document_support: Option<bool>,
+        markup_message_support: Option<bool>,
+        diagnostics_capabilities: DiagnosticsCapabilities,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            related_document_support,
+            markup_message_support,
+            diagnostics_capabilities,
+        }
+    }
+}
+
+/// Client capabilities specific to inline completions.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCompletionClientCapabilities {
+    /// Whether implementation supports dynamic registration for inline completion providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+}
+impl InlineCompletionClientCapabilities {
+    #[must_use]
+    pub const fn new(dynamic_registration: Option<bool>) -> Self {
+        Self {
+            dynamic_registration,
+        }
+    }
+}
+
+/// Notebook specific client capabilities.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookDocumentSyncClientCapabilities {
+    /// Whether implementation supports dynamic registration. If this is
+    /// set to `true` the client supports the new
+    /// `(TextDocumentRegistrationOptions & StaticRegistrationOptions)`
+    /// return value for the corresponding server capability as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// The client supports sending execution summary data per cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_summary_support: Option<bool>,
+}
+impl NotebookDocumentSyncClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        dynamic_registration: Option<bool>,
+        execution_summary_support: Option<bool>,
+    ) -> Self {
+        Self {
+            dynamic_registration,
+            execution_summary_support,
+        }
+    }
+}
+
+/// Show message request client capabilities
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowMessageRequestClientCapabilities {
+    /// Capabilities specific to the `MessageActionItem` type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_action_item: Option<ClientShowMessageActionItemOptions>,
+}
+impl ShowMessageRequestClientCapabilities {
+    #[must_use]
+    pub const fn new(message_action_item: Option<ClientShowMessageActionItemOptions>) -> Self {
+        Self {
+            message_action_item,
+        }
+    }
+}
+
+/// Client capabilities for the showDocument request.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowDocumentClientCapabilities {
+    /// The client has support for the showDocument
+    /// request.
+    pub support: bool,
+}
+impl ShowDocumentClientCapabilities {
+    #[must_use]
+    pub const fn new(support: bool) -> Self {
+        Self { support }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleRequestSupportOptions {
+    /// The client will actively cancel the request.
+    pub cancel: bool,
+    /// The list of requests for which the client
+    /// will retry the request if it receives a
+    /// response with error code `ContentModified`
+    pub retry_on_content_modified: Vec<String>,
+}
+impl StaleRequestSupportOptions {
+    #[must_use]
+    pub const fn new(cancel: bool, retry_on_content_modified: Vec<String>) -> Self {
+        Self {
+            cancel,
+            retry_on_content_modified,
+        }
+    }
+}
+
+/// Client capabilities specific to regular expressions.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RegularExpressionsClientCapabilities {
+    /// The engine's name.
+    pub engine: RegularExpressionEngineKind,
+    /// The engine's version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+impl RegularExpressionsClientCapabilities {
+    #[must_use]
+    pub const fn new(engine: RegularExpressionEngineKind, version: Option<String>) -> Self {
+        Self { engine, version }
+    }
+}
+
+/// Client capabilities specific to the used markdown parser.
+///
+/// @since 3.16.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownClientCapabilities {
+    /// The name of the parser.
+    pub parser: String,
+    /// The version of the parser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// A list of HTML tags that the client allows / supports in
+    /// Markdown.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_tags: Option<Vec<String>>,
+}
+impl MarkdownClientCapabilities {
+    #[must_use]
+    pub const fn new(
+        parser: String,
+        version: Option<String>,
+        allowed_tags: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            parser,
+            version,
+            allowed_tags,
+        }
+    }
+}
+
+/// A document filter where `language` is required field.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentFilterLanguage {
+    /// A language id, like `typescript`.
+    pub language: String,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// A glob pattern, like **/*.{ts,js}. See TextDocumentFilter for examples.
+    ///
+    /// @since 3.18.0 - support for relative patterns. Whether clients support
+    /// relative patterns depends on the client capability
+    /// `textDocuments.filters.relativePatternSupport`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<GlobPattern>,
+}
+impl TextDocumentFilterLanguage {
+    #[must_use]
+    pub const fn new(
+        language: String,
+        scheme: Option<String>,
+        pattern: Option<GlobPattern>,
+    ) -> Self {
+        Self {
+            language,
+            scheme,
+            pattern,
+        }
+    }
+}
+
+/// A document filter where `scheme` is required field.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentFilterScheme {
+    /// A language id, like `typescript`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
+    pub scheme: String,
+    /// A glob pattern, like **/*.{ts,js}. See TextDocumentFilter for examples.
+    ///
+    /// @since 3.18.0 - support for relative patterns. Whether clients support
+    /// relative patterns depends on the client capability
+    /// `textDocuments.filters.relativePatternSupport`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<GlobPattern>,
+}
+impl TextDocumentFilterScheme {
+    #[must_use]
+    pub const fn new(
+        language: Option<String>,
+        scheme: String,
+        pattern: Option<GlobPattern>,
+    ) -> Self {
+        Self {
+            language,
+            scheme,
+            pattern,
+        }
+    }
+}
+
+/// A document filter where `pattern` is required field.
+///
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TextDocumentFilterPattern {
+    /// A language id, like `typescript`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// A Uri [scheme][`Uri::scheme`], like `file` or `untitled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// A glob pattern, like **/*.{ts,js}. See TextDocumentFilter for examples.
+    ///
+    /// @since 3.18.0 - support for relative patterns. Whether clients support
+    /// relative patterns depends on the client capability
+    /// `textDocuments.filters.relativePatternSupport`.
+    pub pattern: GlobPattern,
+}
+impl TextDocumentFilterPattern {
+    #[must_use]
+    pub const fn new(
+        language: Option<String>,
+        scheme: Option<String>,
+        pattern: GlobPattern,
+    ) -> Self {
+        Self {
+            language,
+            scheme,
+            pattern,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeAnnotationsSupportOptions {
+    /// Whether the client groups edits with equal labels into tree nodes,
+    /// for instance all edits labelled with "Changes in Strings" would
+    /// be a tree node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups_on_label: Option<bool>,
+}
+impl ChangeAnnotationsSupportOptions {
+    #[must_use]
+    pub const fn new(groups_on_label: Option<bool>) -> Self {
+        Self { groups_on_label }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSymbolKindOptions {
+    /// The symbol kind values the client supports. When this
+    /// property exists the client also guarantees that it will
+    /// handle values outside its set gracefully and falls back
+    /// to a default value when unknown.
+    ///
+    /// If this property is not present the client only supports
+    /// the symbol kinds from `File` to `Array` as defined in
+    /// the initial version of the protocol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_set: Option<Vec<SymbolKind>>,
+}
+impl ClientSymbolKindOptions {
+    #[must_use]
+    pub const fn new(value_set: Option<Vec<SymbolKind>>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSymbolTagOptions {
+    /// The tags supported by the client.
+    pub value_set: Vec<SymbolTag>,
+}
+impl ClientSymbolTagOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<SymbolTag>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSymbolResolveOptions {
+    /// The properties that a client can resolve lazily. Usually
+    /// `location.range`
+    pub properties: Vec<String>,
+}
+impl ClientSymbolResolveOptions {
+    #[must_use]
+    pub const fn new(properties: Vec<String>) -> Self {
+        Self { properties }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCompletionItemOptions {
+    /// Client supports snippets as insert text.
+    ///
+    /// A snippet can define tab stops and placeholders with `$1`, `$2`
+    /// and `${3:foo}`. `$0` defines the final tab stop, it defaults to
+    /// the end of the snippet. Placeholders with equal identifiers are linked,
+    /// that is typing in one will update others too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_support: Option<bool>,
+    /// Client supports commit characters on a completion item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_characters_support: Option<bool>,
+    /// Client supports the following content formats for the documentation
+    /// property. The order describes the preferred format of the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation_format: Option<Vec<MarkupKind>>,
+    /// Client supports the deprecated property on a completion item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deprecated_support: Option<bool>,
+    /// Client supports the preselect property on a completion item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preselect_support: Option<bool>,
+    /// Client supports the tag property on a completion item. Clients supporting
+    /// tags have to handle unknown tags gracefully. Clients especially need to
+    /// preserve unknown tags when sending a completion item back to the server in
+    /// a resolve call.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_support: Option<CompletionItemTagOptions>,
+    /// Client support insert replace edit to control different behavior if a
+    /// completion item is inserted in the text or should replace text.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_replace_support: Option<bool>,
+    /// Indicates which properties a client can resolve lazily on a completion
+    /// item. Before version 3.16.0 only the predefined properties `documentation`
+    /// and `details` could be resolved lazily.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_support: Option<ClientCompletionItemResolveOptions>,
+    /// The client supports the `insertTextMode` property on
+    /// a completion item to override the whitespace handling mode
+    /// as defined by the client (see `insertTextMode`).
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_text_mode_support: Option<ClientCompletionItemInsertTextModeOptions>,
+    /// The client has support for completion item label
+    /// details (see also `CompletionItemLabelDetails`).
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_details_support: Option<bool>,
+}
+impl ClientCompletionItemOptions {
+    #[must_use]
+    pub const fn new(
+        snippet_support: Option<bool>,
+        commit_characters_support: Option<bool>,
+        documentation_format: Option<Vec<MarkupKind>>,
+        deprecated_support: Option<bool>,
+        preselect_support: Option<bool>,
+        tag_support: Option<CompletionItemTagOptions>,
+        insert_replace_support: Option<bool>,
+        resolve_support: Option<ClientCompletionItemResolveOptions>,
+        insert_text_mode_support: Option<ClientCompletionItemInsertTextModeOptions>,
+        label_details_support: Option<bool>,
+    ) -> Self {
+        Self {
+            snippet_support,
+            commit_characters_support,
+            documentation_format,
+            deprecated_support,
+            preselect_support,
+            tag_support,
+            insert_replace_support,
+            resolve_support,
+            insert_text_mode_support,
+            label_details_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCompletionItemOptionsKind {
+    /// The completion item kind values the client supports. When this
+    /// property exists the client also guarantees that it will
+    /// handle values outside its set gracefully and falls back
+    /// to a default value when unknown.
+    ///
+    /// If this property is not present the client only supports
+    /// the completion items kinds from `Text` to `Reference` as defined in
+    /// the initial version of the protocol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_set: Option<Vec<CompletionItemKind>>,
+}
+impl ClientCompletionItemOptionsKind {
+    #[must_use]
+    pub const fn new(value_set: Option<Vec<CompletionItemKind>>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// The client supports the following `CompletionList` specific
+/// capabilities.
+///
+/// @since 3.17.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionListCapabilities {
+    /// The client supports the following itemDefaults on
+    /// a completion list.
+    ///
+    /// The value lists the supported property names of the
+    /// `CompletionList.itemDefaults` object. If omitted
+    /// no properties are supported.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_defaults: Option<Vec<String>>,
+    /// Specifies whether the client supports `CompletionList.applyKind` to
+    /// indicate how supported values from `completionList.itemDefaults`
+    /// and `completion` will be combined.
+    ///
+    /// If a client supports `applyKind` it must support it for all fields
+    /// that it supports that are listed in `CompletionList.applyKind`. This
+    /// means when clients add support for new/future fields in completion
+    /// items the MUST also support merge for them if those fields are
+    /// defined in `CompletionList.applyKind`.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_kind_support: Option<bool>,
+}
+impl CompletionListCapabilities {
+    #[must_use]
+    pub const fn new(item_defaults: Option<Vec<String>>, apply_kind_support: Option<bool>) -> Self {
+        Self {
+            item_defaults,
+            apply_kind_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSignatureInformationOptions {
+    /// Client supports the following content formats for the documentation
+    /// property. The order describes the preferred format of the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation_format: Option<Vec<MarkupKind>>,
+    /// Client capabilities specific to parameter information.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_information: Option<ClientSignatureParameterInformationOptions>,
+    /// The client supports the `activeParameter` property on `SignatureInformation`
+    /// literal.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_parameter_support: Option<bool>,
+    /// The client supports the `activeParameter` property on
+    /// `SignatureHelp`/`SignatureInformation` being set to `null` to
+    /// indicate that no parameter should be active.
+    ///
+    /// @since 3.18.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_active_parameter_support: Option<bool>,
+}
+impl ClientSignatureInformationOptions {
+    #[must_use]
+    pub const fn new(
+        documentation_format: Option<Vec<MarkupKind>>,
+        parameter_information: Option<ClientSignatureParameterInformationOptions>,
+        active_parameter_support: Option<bool>,
+        no_active_parameter_support: Option<bool>,
+    ) -> Self {
+        Self {
+            documentation_format,
+            parameter_information,
+            active_parameter_support,
+            no_active_parameter_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCodeActionLiteralOptions {
+    /// The code action kind is support with the following value
+    /// set.
+    pub code_action_kind: ClientCodeActionKindOptions,
+}
+impl ClientCodeActionLiteralOptions {
+    #[must_use]
+    pub const fn new(code_action_kind: ClientCodeActionKindOptions) -> Self {
+        Self { code_action_kind }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCodeActionResolveOptions {
+    /// The properties that a client can resolve lazily.
+    pub properties: Vec<String>,
+}
+impl ClientCodeActionResolveOptions {
+    #[must_use]
+    pub const fn new(properties: Vec<String>) -> Self {
+        Self { properties }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeActionTagOptions {
+    /// The tags supported by the client.
+    pub value_set: Vec<CodeActionTag>,
+}
+impl CodeActionTagOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<CodeActionTag>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCodeLensResolveOptions {
+    /// The properties that a client can resolve lazily.
+    pub properties: Vec<String>,
+}
+impl ClientCodeLensResolveOptions {
+    #[must_use]
+    pub const fn new(properties: Vec<String>) -> Self {
+        Self { properties }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientFoldingRangeKindOptions {
+    /// The folding range kind values the client supports. When this
+    /// property exists the client also guarantees that it will
+    /// handle values outside its set gracefully and falls back
+    /// to a default value when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_set: Option<Vec<FoldingRangeKind>>,
+}
+impl ClientFoldingRangeKindOptions {
+    #[must_use]
+    pub const fn new(value_set: Option<Vec<FoldingRangeKind>>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientFoldingRangeOptions {
+    /// If set, the client signals that it supports setting collapsedText on
+    /// folding ranges to display custom labels instead of the default text.
+    ///
+    /// @since 3.17.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapsed_text: Option<bool>,
+}
+impl ClientFoldingRangeOptions {
+    #[must_use]
+    pub const fn new(collapsed_text: Option<bool>) -> Self {
+        Self { collapsed_text }
+    }
+}
+
+/// General diagnostics capabilities for pull and push model.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsCapabilities {
+    /// Whether the clients accepts diagnostics with related information.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_information: Option<bool>,
+    /// Client supports the tag property to provide meta data about a diagnostic.
+    /// Clients supporting tags have to handle unknown tags gracefully.
+    ///
+    /// @since 3.15.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_support: Option<ClientDiagnosticsTagOptions>,
+    /// Client supports a codeDescription property
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_description_support: Option<bool>,
+    /// Whether code action supports the `data` property which is
+    /// preserved between a `textDocument/publishDiagnostics` and
+    /// `textDocument/codeAction` request.
+    ///
+    /// @since 3.16.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_support: Option<bool>,
+}
+impl DiagnosticsCapabilities {
+    #[must_use]
+    pub const fn new(
+        related_information: Option<bool>,
+        tag_support: Option<ClientDiagnosticsTagOptions>,
+        code_description_support: Option<bool>,
+        data_support: Option<bool>,
+    ) -> Self {
+        Self {
+            related_information,
+            tag_support,
+            code_description_support,
+            data_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSemanticTokensRequestOptions {
+    /// The client will send the `textDocument/semanticTokens/range` request if
+    /// the server provides a corresponding handler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<ClientSemanticTokensRequestOptionsRange>,
+    /// The client will send the `textDocument/semanticTokens/full` request if
+    /// the server provides a corresponding handler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full: Option<ClientSemanticTokensRequestOptionsFull>,
+}
+impl ClientSemanticTokensRequestOptions {
+    #[must_use]
+    pub const fn new(
+        range: Option<ClientSemanticTokensRequestOptionsRange>,
+        full: Option<ClientSemanticTokensRequestOptionsFull>,
+    ) -> Self {
+        Self { range, full }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientInlayHintResolveOptions {
+    /// The properties that a client can resolve lazily.
+    pub properties: Vec<String>,
+}
+impl ClientInlayHintResolveOptions {
+    #[must_use]
+    pub const fn new(properties: Vec<String>) -> Self {
+        Self { properties }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientShowMessageActionItemOptions {
+    /// Whether the client supports additional attributes which
+    /// are preserved and send back to the server in the
+    /// request's response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_properties_support: Option<bool>,
+}
+impl ClientShowMessageActionItemOptions {
+    #[must_use]
+    pub const fn new(additional_properties_support: Option<bool>) -> Self {
+        Self {
+            additional_properties_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItemTagOptions {
+    /// The tags supported by the client.
+    pub value_set: Vec<CompletionItemTag>,
+}
+impl CompletionItemTagOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<CompletionItemTag>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCompletionItemResolveOptions {
+    /// The properties that a client can resolve lazily.
+    pub properties: Vec<String>,
+}
+impl ClientCompletionItemResolveOptions {
+    #[must_use]
+    pub const fn new(properties: Vec<String>) -> Self {
+        Self { properties }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCompletionItemInsertTextModeOptions {
+    pub value_set: Vec<InsertTextMode>,
+}
+impl ClientCompletionItemInsertTextModeOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<InsertTextMode>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSignatureParameterInformationOptions {
+    /// The client supports processing label offsets instead of a
+    /// simple label string.
+    ///
+    /// @since 3.14.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_offset_support: Option<bool>,
+}
+impl ClientSignatureParameterInformationOptions {
+    #[must_use]
+    pub const fn new(label_offset_support: Option<bool>) -> Self {
+        Self {
+            label_offset_support,
+        }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCodeActionKindOptions {
+    /// The code action kind values the client supports. When this
+    /// property exists the client also guarantees that it will
+    /// handle values outside its set gracefully and falls back
+    /// to a default value when unknown.
+    pub value_set: Vec<CodeActionKind>,
+}
+impl ClientCodeActionKindOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<CodeActionKind>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientDiagnosticsTagOptions {
+    /// The tags supported by the client.
+    pub value_set: Vec<DiagnosticTag>,
+}
+impl ClientDiagnosticsTagOptions {
+    #[must_use]
+    pub const fn new(value_set: Vec<DiagnosticTag>) -> Self {
+        Self { value_set }
+    }
+}
+
+/// @since 3.18.0
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Eq, Hash, Default, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSemanticTokensRequestFullDelta {
+    /// The client will send the `textDocument/semanticTokens/full/delta` request if
+    /// the server provides a corresponding handler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<bool>,
+}
+impl ClientSemanticTokensRequestFullDelta {
+    #[must_use]
+    pub const fn new(delta: Option<bool>) -> Self {
+        Self { delta }
+    }
+}
+
+impl Default for Message {
+    fn default() -> Self {
+        Message::String(String::default())
+    }
+}
+/// Represents a semantic token (serialized as five uintegers).
+#[derive(Debug, Eq, PartialEq, Copy, Clone, Default, Hash)]
+pub struct SemanticToken {
+    /// Token line number, relative to the start of the previous token.
+    pub delta_line: u32,
+    /// Token start character, relative to the start of the previous token (relative to 0 or
+    /// the previous token’s start if they are on the same line).
+    pub delta_start: u32,
+    /// The length of the token.
+    pub length: u32,
+    /// Will be looked up in [`SemanticTokensLegend::token_types`]. We currently ask that
+    /// `tokenType` < 65536.
+    pub token_type: u32,
+    /// Each set bit will be looked up in [`SemanticTokensLegend::token_modifiers`].
+    pub token_modifiers_bitset: u32,
+}
+impl From<[u32; 5]> for SemanticToken {
+    fn from(slice: [u32; 5]) -> Self {
+        Self {
+            delta_line: slice[0],
+            delta_start: slice[1],
+            length: slice[2],
+            token_type: slice[3],
+            token_modifiers_bitset: slice[4],
+        }
+    }
+}
+impl From<SemanticToken> for [u32; 5] {
+    fn from(token: SemanticToken) -> Self {
+        [
+            token.delta_line,
+            token.delta_start,
+            token.length,
+            token.token_type,
+            token.token_modifiers_bitset,
+        ]
+    }
+}
+impl SemanticToken {
+    fn deserialize_tokens<'de, D>(deserializer: D) -> Result<Vec<SemanticToken>, D::Error>
     where
-        SER: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+        D: serde::Deserializer<'de>,
     {
-        let json_str = serde_json::to_string(ms).unwrap();
-        assert_eq!(&json_str, expected);
-        let deserialized: SER = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(&deserialized, ms);
+        let data = Vec::<u32>::deserialize(deserializer)?;
+        let chunks = data.chunks_exact(5);
+        if !chunks.remainder().is_empty() {
+            return Result::Err(serde::de::Error::custom("Length is not divisible by 5"));
+        }
+        Result::Ok(
+            chunks
+                .map(|chunk| Self {
+                    delta_line: chunk[0],
+                    delta_start: chunk[1],
+                    length: chunk[2],
+                    token_type: chunk[3],
+                    token_modifiers_bitset: chunk[4],
+                })
+                .collect(),
+        )
     }
-
-    pub(crate) fn test_deserialization<T>(json: &str, expected: &T)
+    fn serialize_tokens<S>(tokens: &[SemanticToken], serializer: S) -> Result<S::Ok, S::Error>
     where
-        T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+        S: serde::Serializer,
     {
-        let value = serde_json::from_str::<T>(json).unwrap();
-        assert_eq!(&value, expected);
+        let mut seq = serializer.serialize_seq(Some(tokens.len() * 5))?;
+        for token in tokens {
+            seq.serialize_element(&token.delta_line)?;
+            seq.serialize_element(&token.delta_start)?;
+            seq.serialize_element(&token.length)?;
+            seq.serialize_element(&token.token_type)?;
+            seq.serialize_element(&token.token_modifiers_bitset)?;
+        }
+        seq.end()
     }
-
-    #[test]
-    fn one_of() {
-        test_serialization(&OneOf::<bool, ()>::Left(true), r#"true"#);
-        test_serialization(&OneOf::<String, ()>::Left("abcd".into()), r#""abcd""#);
-        test_serialization(
-            &OneOf::<String, WorkDoneProgressOptions>::Right(WorkDoneProgressOptions {
-                work_done_progress: Some(false),
-            }),
-            r#"{"workDoneProgress":false}"#,
-        );
-    }
-
-    #[test]
-    fn number_or_string() {
-        test_serialization(&NumberOrString::Number(123), r#"123"#);
-
-        test_serialization(&NumberOrString::String("abcd".into()), r#""abcd""#);
-    }
-
-    #[test]
-    fn marked_string() {
-        test_serialization(&MarkedString::from_markdown("xxx".into()), r#""xxx""#);
-
-        test_serialization(
-            &MarkedString::from_language_code("lang".into(), "code".into()),
-            r#"{"language":"lang","value":"code"}"#,
-        );
-    }
-
-    #[test]
-    fn language_string() {
-        test_serialization(
-            &LanguageString {
-                language: "LL".into(),
-                value: "VV".into(),
-            },
-            r#"{"language":"LL","value":"VV"}"#,
-        );
-    }
-
-    #[test]
-    fn workspace_edit() {
-        test_serialization(
-            &WorkspaceEdit {
-                changes: Some(vec![].into_iter().collect()),
-                document_changes: None,
-                ..Default::default()
-            },
-            r#"{"changes":{}}"#,
-        );
-
-        test_serialization(
-            &WorkspaceEdit {
-                changes: None,
-                document_changes: None,
-                ..Default::default()
-            },
-            r#"{}"#,
-        );
-
-        test_serialization(
-            &WorkspaceEdit {
-                changes: Some(
-                    vec![(Url::parse("file://test").unwrap(), vec![])]
-                        .into_iter()
-                        .collect(),
-                ),
-                document_changes: None,
-                ..Default::default()
-            },
-            // `Url` stores the URI verbatim (RFC3986), unlike `url::Url` which
-            // would WHATWG-normalize this host-only file URL to `file://test/`.
-            r#"{"changes":{"file://test":[]}}"#,
-        );
-    }
-
-    #[test]
-    fn root_uri_can_be_missing() {
-        serde_json::from_str::<InitializeParams>(r#"{ "capabilities": {} }"#).unwrap();
-    }
-
-    #[test]
-    fn test_watch_kind() {
-        test_serialization(&WatchKind::Create, "1");
-        test_serialization(&(WatchKind::Create | WatchKind::Change), "3");
-        test_serialization(
-            &(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
-            "7",
-        );
-    }
-
-    #[test]
-    fn test_resource_operation_kind() {
-        test_serialization(
-            &vec![
-                ResourceOperationKind::Create,
-                ResourceOperationKind::Rename,
-                ResourceOperationKind::Delete,
-            ],
-            r#"["create","rename","delete"]"#,
-        );
-    }
+}
+#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum MessageActionItemProperty {
+    String(String),
+    Bool(bool),
+    Int(i32),
+    Object(LSPObject),
 }

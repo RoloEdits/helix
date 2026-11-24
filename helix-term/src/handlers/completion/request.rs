@@ -4,16 +4,18 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_util::Future;
-use helix_core::completion::CompletionProvider;
-use helix_core::syntax::config::LanguageServerFeature;
+use helix_core::{completion::CompletionProvider, syntax::config::LanguageServerFeature};
 use helix_event::{cancelable_future, TaskController, TaskHandle};
-use helix_lsp::lsp;
-use helix_lsp::lsp::{CompletionContext, CompletionTriggerKind};
-use helix_lsp::util::pos_to_lsp_pos;
-use helix_stdx::rope::RopeSliceExt;
-use helix_view::document::{Mode, SavePoint};
-use helix_view::handlers::completion::{CompletionEvent, ResponseContext};
-use helix_view::{Document, DocumentId, Editor, ViewId};
+use helix_view::{
+    document::{Mode, SavePoint},
+    handlers::completion::{CompletionEvent, ResponseContext},
+    Document, DocumentId, Editor, ViewId,
+};
+use log::error;
+use lsp::types::{CompletionContext, CompletionList, CompletionTriggerKind};
+use lsp::util::pos_to_lsp_pos;
+use lsp::LanguageServer;
+use stdx::rope::RopeSliceExt;
 use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Instant};
 
@@ -195,15 +197,18 @@ fn request_completions(
     let trigger_text = text.slice(..cursor);
 
     let mut seen_language_servers = HashSet::new();
+
     let language_servers: Vec<_> = doc
         .language_servers_with_feature(LanguageServerFeature::Completion)
         .filter(|ls| seen_language_servers.insert(ls.id()))
         .collect();
+
     let mut requests = JoinSet::new();
+
     for (priority, ls) in language_servers.iter().enumerate() {
         let context = if trigger.kind == TriggerKind::Manual {
-            lsp::CompletionContext {
-                trigger_kind: lsp::CompletionTriggerKind::INVOKED,
+            CompletionContext {
+                trigger_kind: CompletionTriggerKind::Invoked,
                 trigger_character: None,
             }
         } else {
@@ -220,13 +225,13 @@ fn request_completions(
                     });
 
             if trigger_char.is_some() {
-                lsp::CompletionContext {
-                    trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::TriggerCharacter,
                     trigger_character: trigger_char.cloned(),
                 }
             } else {
-                lsp::CompletionContext {
-                    trigger_kind: lsp::CompletionTriggerKind::INVOKED,
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::Invoked,
                     trigger_character: None,
                 }
             }
@@ -290,15 +295,15 @@ fn request_completions(
 }
 
 fn request_completions_from_language_server(
-    ls: &helix_lsp::Client,
+    language_server: &Arc<LanguageServer>,
     doc: &Document,
     view: ViewId,
-    context: lsp::CompletionContext,
+    context: CompletionContext,
     priority: i8,
     savepoint: Arc<SavePoint>,
-) -> impl Future<Output = CompletionResponse> {
-    let provider = ls.id();
-    let offset_encoding = ls.offset_encoding();
+) -> impl Future<Output = CompletionResponse> + use<> {
+    let provider = language_server.id();
+    let offset_encoding = language_server.offset_encoding();
     let text = doc.text();
     let cursor = doc.selection(view).primary().cursor(text.slice(..));
     let pos = pos_to_lsp_pos(text, cursor, offset_encoding);
@@ -306,26 +311,31 @@ fn request_completions_from_language_server(
 
     // it's important that this is before the async block (and that this is not an async function)
     // to ensure the request is dispatched right away before any new edit notifications
-    let completion_response = ls.completion(doc_id, pos, None, context).unwrap();
+    let completion_response = language_server
+        .completion(doc_id, pos, None, context)
+        .unwrap();
+
     async move {
-        let response: Option<lsp::CompletionResponse> = completion_response
+        let response = completion_response
             .await
-            .inspect_err(|err| log::error!("completion request failed: {err}"))
+            .inspect_err(|err| error!("completion request failed: {err}"))
             .ok()
             .flatten();
+
         let (mut items, is_incomplete) = match response {
-            Some(lsp::CompletionResponse::Array(items)) => (items, false),
-            Some(lsp::CompletionResponse::List(lsp::CompletionList {
-                is_incomplete,
-                items,
-            })) => (items, is_incomplete),
+            Some(lsp::types::CompletionResponse::CompletionItemList(items)) => (items, false),
+            Some(lsp::types::CompletionResponse::CompletionList(completion)) => {
+                (completion.items, completion.is_incomplete)
+            }
             None => (Vec::new(), false),
         };
+
         items.sort_by(|item1, item2| {
             let sort_text1 = item1.sort_text.as_deref().unwrap_or(&item1.label);
             let sort_text2 = item2.sort_text.as_deref().unwrap_or(&item2.label);
             sort_text1.cmp(sort_text2)
         });
+
         CompletionResponse {
             items: CompletionItems::Lsp(items),
             context: ResponseContext {
@@ -333,6 +343,7 @@ fn request_completions_from_language_server(
                 priority,
                 savepoint,
             },
+
             provider: CompletionProvider::Lsp(provider),
         }
     }
@@ -342,32 +353,40 @@ pub fn request_incomplete_completion_list(editor: &mut Editor, handle: TaskHandl
     let handler = &mut editor.handlers.completions;
     let mut requests = JoinSet::new();
     let mut savepoint = None;
+
     for (&provider, context) in &handler.active_completions {
         if !context.is_incomplete {
             continue;
         }
+
         let CompletionProvider::Lsp(ls_id) = provider else {
-            log::error!("non-lsp incomplete completion lists");
+            error!("non-lsp incomplete completion lists");
             continue;
         };
-        let Some(ls) = editor.language_servers.get_by_id(ls_id) else {
+
+        let Some(language_server) = editor.language_servers.get_by_id(ls_id) else {
             continue;
         };
+
         let (view, doc) = current!(editor);
+
         let savepoint = savepoint.get_or_insert_with(|| doc.savepoint(view)).clone();
+
         let request = request_completions_from_language_server(
-            ls,
+            &language_server,
             doc,
             view.id,
             CompletionContext {
-                trigger_kind: CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
+                trigger_kind: CompletionTriggerKind::TriggerForIncompleteCompletions,
                 trigger_character: None,
             },
             context.priority,
             savepoint,
         );
+
         requests.spawn(request);
     }
+
     if !requests.is_empty() {
         tokio::spawn(replace_completions(handle, requests, true));
     }

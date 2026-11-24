@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Instant};
 
-use helix_lsp::LanguageServerId;
+use lsp::LanguageServerId;
 
 #[derive(Default, Debug)]
 pub struct ProgressSpinners {

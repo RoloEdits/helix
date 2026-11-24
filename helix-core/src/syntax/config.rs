@@ -301,36 +301,45 @@ where
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum LanguageServerFeature {
-    Format,
+    Completion,
+    Hover,
+    SignatureHelp,
     GotoDeclaration,
     GotoDefinition,
     GotoTypeDefinition,
-    GotoReference,
     GotoImplementation,
-    // Goto, use bitflags, combining previous Goto members?
-    SignatureHelp,
-    Hover,
+    GotoReference,
     DocumentHighlight,
-    Completion,
+    DocumentSymbol,
     CodeAction,
-    DocumentLinks,
-    WorkspaceCommand,
-    DocumentSymbols,
-    WorkspaceSymbols,
-    // Symbols, use bitflags, see above?
-    Diagnostics,
-    PullDiagnostics,
-    RenameSymbol,
-    InlayHints,
-    DocumentColors,
+    CodeLens,
+    DocumentLink,
+    Color,
+    DocumentFormatting,
+    DocumentRangeFormatting,
+    DocumentOnTypeFormatting,
+    Rename,
+    FoldingRange,
+    ExecuteCommand,
+    SelectionRange,
+    LinkedEditingRange,
     CallHierarchy,
+    SemanticTokens,
+    Moniker,
+    TypeHierarchy,
+    InlineValue,
+    InlayHint,
+    /// Pull Diagnostics
+    Diagnostic,
+    WorkspaceSymbol,
+    InlineCompletion,
 }
 
 impl Display for LanguageServerFeature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use LanguageServerFeature::*;
         let feature = match self {
-            Format => "format",
+            DocumentFormatting => "format",
             GotoDeclaration => "goto-declaration",
             GotoDefinition => "goto-definition",
             GotoTypeDefinition => "goto-type-definition",
@@ -341,18 +350,31 @@ impl Display for LanguageServerFeature {
             DocumentHighlight => "document-highlight",
             Completion => "completion",
             CodeAction => "code-action",
-            DocumentLinks => "document-links",
-            WorkspaceCommand => "workspace-command",
-            DocumentSymbols => "document-symbols",
-            WorkspaceSymbols => "workspace-symbols",
-            Diagnostics => "diagnostics",
-            PullDiagnostics => "pull-diagnostics",
-            RenameSymbol => "rename-symbol",
-            InlayHints => "inlay-hints",
-            DocumentColors => "document-colors",
+            DocumentLink => "document-links",
+            ExecuteCommand => "workspace-command",
+            DocumentSymbol => "document-symbols",
+            WorkspaceSymbol => "workspace-symbols",
+            // TODO: both mean the same?
+            Diagnostic => "diagnostics",
+            // PullDiagnostics => "pull-diagnostics",
+            Rename => "rename-symbol",
+            InlayHint => "inlay-hints",
+            Color => "document-colors",
             CallHierarchy => "call-hierarchy",
+            CodeLens => "code-lens",
+            DocumentRangeFormatting => "document-range-formatting",
+            DocumentOnTypeFormatting => "document-on-type-formatting",
+            FoldingRange => "folding-range",
+            SelectionRange => "selection-range",
+            LinkedEditingRange => "link-editing-range",
+            SemanticTokens => "semantic-tokens",
+            Moniker => "moniker",
+            TypeHierarchy => "type-hierarchy",
+            InlineValue => "inline-value",
+            InlineCompletion => "inline-completion",
         };
-        write!(f, "{feature}",)
+
+        write!(f, "{feature}")
     }
 }
 
@@ -443,7 +465,7 @@ pub struct LanguageServerConfiguration {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub environment: HashMap<String, String>,
     #[serde(default, skip_serializing, deserialize_with = "deserialize_lsp_config")]
-    pub config: Option<serde_json::Value>,
+    pub config: Option<sonic_rs::Value>,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
     #[serde(default)]
@@ -619,7 +641,7 @@ where
         .transpose()
 }
 
-fn deserialize_lsp_config<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+fn deserialize_lsp_config<'de, D>(deserializer: D) -> Result<Option<sonic_rs::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

@@ -1,6 +1,5 @@
 use helix_core::indent::IndentStyle;
 use helix_core::{coords_at_pos, encoding, unicode::width::UnicodeWidthStr, Position};
-use helix_lsp::lsp::DiagnosticSeverity;
 use helix_view::document::DEFAULT_LANGUAGE_NAME;
 use helix_view::{
     document::{Mode, SCRATCH_BUFFER_NAME},
@@ -8,6 +7,7 @@ use helix_view::{
     theme::Style,
     Document, Editor, View,
 };
+use lsp::types::DiagnosticSeverity;
 
 use crate::ui::ProgressSpinners;
 
@@ -274,11 +274,14 @@ where
                 //
                 // Most often the diagnostics will be for warnings and errors.
                 // Errors should tend to be fixed fast, leaving warnings as the most common.
-                Some(DiagnosticSeverity::WARNING) => counts.2 += 1,
-                Some(DiagnosticSeverity::ERROR) => counts.3 += 1,
-                Some(DiagnosticSeverity::HINT) => counts.0 += 1,
-                Some(DiagnosticSeverity::INFORMATION) => counts.1 += 1,
-                // Fallback to `hint`.
+                Some(DiagnosticSeverity::Warning) => counts.2 += 1,
+                Some(DiagnosticSeverity::Error) => counts.3 += 1,
+                Some(DiagnosticSeverity::Hint) => counts.0 += 1,
+                Some(DiagnosticSeverity::Information) => counts.1 += 1,
+                // NOTE: Fallback to `hint`.
+                //
+                // LSP spec recommends to fallback to `error`, but in practice
+                // we have found that hint seems to be the more expected choice.
                 _ => counts.0 += 1,
             }
             counts
@@ -576,7 +579,7 @@ fn render_cwd<'a, F>(context: &mut RenderContext<'a>, write: F)
 where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
-    let cwd = helix_stdx::env::current_working_dir();
+    let cwd = stdx::env::current_working_dir();
     let cwd = cwd
         .file_name()
         .unwrap_or_default()

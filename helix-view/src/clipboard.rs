@@ -132,7 +132,7 @@ mod external {
 
         #[cfg(not(any(windows, target_os = "macos")))]
         fn default() -> Self {
-            use helix_stdx::env::{binary_exists, env_var_is_set};
+            use stdx::env::{binary_exists, env_var_is_set};
 
             fn is_exit_success(program: &str, args: &[&str]) -> bool {
                 std::process::Command::new(program)

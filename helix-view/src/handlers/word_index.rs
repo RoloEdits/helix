@@ -10,8 +10,8 @@ use helix_core::{
     chars::char_is_word, diff::compare_ropes, fuzzy::fuzzy_match, ChangeSet, Rope, RopeSlice,
 };
 use helix_event::{register_hook, AsyncHook, TaskController, TaskHandle};
-use helix_stdx::rope::RopeSliceExt as _;
 use parking_lot::RwLock;
+use stdx::rope::RopeSliceExt as _;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{

@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet};
-
-use crate::lsp;
+use log::error;
+use types::{FileOperationPatternKind, FileOperationRegistrationOptions, ServerCapabilities};
 
 #[derive(Default, Debug)]
 pub(crate) struct FileOperationFilter {
@@ -11,57 +11,68 @@ pub(crate) struct FileOperationFilter {
 }
 
 impl FileOperationFilter {
-    fn new(capability: Option<&lsp::FileOperationRegistrationOptions>) -> FileOperationFilter {
-        let Some(cap) = capability else {
+    fn new(capability: Option<&FileOperationRegistrationOptions>) -> FileOperationFilter {
+        let Some(options) = capability else {
             return FileOperationFilter::default();
         };
+
         let mut dir_globs = GlobSet::builder();
         let mut file_globs = GlobSet::builder();
-        for filter in &cap.filters {
+
+        for filter in &options.filters {
             // TODO: support other url schemes
             let is_non_file_schema = filter
                 .scheme
                 .as_ref()
                 .is_some_and(|schema| schema != "file");
+
             if is_non_file_schema {
                 continue;
             }
+
             let ignore_case = filter
                 .pattern
                 .options
                 .as_ref()
                 .and_then(|opts| opts.ignore_case)
                 .unwrap_or(false);
+
             let mut glob_builder = GlobBuilder::new(&filter.pattern.glob);
             glob_builder.case_insensitive(ignore_case);
+
             let glob = match glob_builder.build() {
                 Ok(glob) => glob,
                 Err(err) => {
-                    log::error!("invalid glob send by LS: {err}");
+                    error!("invalid glob send by LS: {err}");
                     continue;
                 }
             };
+
             match filter.pattern.matches {
-                Some(lsp::FileOperationPatternKind::File) => {
+                Some(FileOperationPatternKind::File) => {
                     file_globs.add(glob);
                 }
-                Some(lsp::FileOperationPatternKind::Folder) => {
+                Some(FileOperationPatternKind::Folder) => {
                     dir_globs.add(glob);
                 }
+                Some(FileOperationPatternKind::Custom(_)) => todo!(),
                 None => {
                     file_globs.add(glob.clone());
                     dir_globs.add(glob);
                 }
             };
         }
+
         let file_globs = file_globs.build().unwrap_or_else(|err| {
-            log::error!("invalid globs send by LS: {err}");
+            error!("invalid globs send by LS: {err}");
             GlobSet::empty()
         });
+
         let dir_globs = dir_globs.build().unwrap_or_else(|err| {
-            log::error!("invalid globs send by LS: {err}");
+            error!("invalid globs send by LS: {err}");
             GlobSet::empty()
         });
+
         FileOperationFilter {
             dir_globs,
             file_globs,
@@ -88,14 +99,16 @@ pub(crate) struct FileOperationsInterest {
 }
 
 impl FileOperationsInterest {
-    pub fn new(capabilities: &lsp::ServerCapabilities) -> FileOperationsInterest {
+    pub fn new(capabilities: &ServerCapabilities) -> FileOperationsInterest {
         let capabilities = capabilities
             .workspace
             .as_ref()
             .and_then(|capabilities| capabilities.file_operations.as_ref());
+
         let Some(capabilities) = capabilities else {
             return FileOperationsInterest::default();
         };
+
         FileOperationsInterest {
             did_create: FileOperationFilter::new(capabilities.did_create.as_ref()),
             will_create: FileOperationFilter::new(capabilities.will_create.as_ref()),

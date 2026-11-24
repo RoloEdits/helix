@@ -7,7 +7,6 @@ use crate::{
 use dap::{StackFrame, Thread, ThreadStates};
 use helix_core::syntax::config::{DebugConfigCompletion, DebugTemplate};
 use helix_dap::{self as dap, requests::TerminateArguments};
-use helix_lsp::block_on;
 use helix_view::editor::Breakpoint;
 
 use serde_json::{to_value, Value};
@@ -164,7 +163,7 @@ pub fn dap_start_impl(
             .collect()
     };
 
-    args.insert("cwd", to_value(helix_stdx::env::current_working_dir())?);
+    args.insert("cwd", to_value(stdx::env::current_working_dir())?);
 
     let args = to_value(args).unwrap();
 
@@ -462,7 +461,7 @@ pub fn dap_pause(cx: &mut Context) {
         let debugger = debugger!(editor);
         let request = debugger.pause(thread.id);
         // NOTE: we don't need to set active thread id here because DAP will emit a "stopped" event
-        if let Err(e) = block_on(request) {
+        if let Err(e) = lsp::block_on(request) {
             editor.set_error(format!("Failed to pause: {}", e));
         }
     })
@@ -547,7 +546,7 @@ pub fn dap_variables(cx: &mut Context) {
     };
 
     let frame_id = stack_frame.id;
-    let scopes = match block_on(debugger.scopes(frame_id)) {
+    let scopes = match lsp::block_on(debugger.scopes(frame_id)) {
         Ok(s) => s,
         Err(e) => {
             cx.editor.set_error(format!("Failed to get scopes: {}", e));
@@ -566,7 +565,7 @@ pub fn dap_variables(cx: &mut Context) {
     for scope in scopes.iter() {
         // use helix_view::graphics::Style;
         use tui::text::Span;
-        let response = block_on(debugger.variables(scope.variables_reference));
+        let response = lsp::block_on(debugger.variables(scope.variables_reference));
 
         variables.push(Spans::from(Span::styled(
             format!("▸ {}", scope.name),
@@ -735,7 +734,7 @@ pub fn dap_edit_log(cx: &mut Context) {
 
 pub fn dap_switch_thread(cx: &mut Context) {
     thread_picker(cx, |editor, thread| {
-        block_on(select_thread_id(editor, thread.id, true));
+        lsp::block_on(select_thread_id(editor, thread.id, true));
     })
 }
 pub fn dap_switch_stack_frame(cx: &mut Context) {

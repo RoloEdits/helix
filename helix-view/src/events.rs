@@ -1,6 +1,6 @@
 use helix_core::{ChangeSet, Rope};
 use helix_event::events;
-use helix_lsp::LanguageServerId;
+use lsp::LanguageServerId;
 
 use crate::{editor::Config, Document, DocumentId, Editor, ViewId};
 
@@ -31,7 +31,7 @@ events! {
     }
     LanguageServerExited<'a> {
         editor: &'a mut Editor,
-        server_id: LanguageServerId
+        id: LanguageServerId
     }
 
     // NOTE: this event is simple for now and is expected to change as the config system evolves.

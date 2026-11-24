@@ -13,13 +13,22 @@ use helix_core::snippets::{ActiveSnippet, SnippetRenderCtx};
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_core::text_annotations::{InlineAnnotation, Overlay};
 use helix_event::TaskController;
-use helix_lsp::util::lsp_pos_to_pos;
-use helix_stdx::faccess::{copy_metadata, readonly};
 use helix_vcs::{DiffHandle, DiffProviderRegistry};
+use lsp::types::{Code, DiagnosticSeverity, Message};
+use lsp::{
+    types::{FormattingOptions, Position, TextDocumentIdentifier, VersionedTextDocumentIdentifier},
+    util::lsp_pos_to_pos,
+    LanguageServer, LanguageServerId, LanguageServerName,
+};
 use std::sync::OnceLock;
+use stdx::{
+    faccess::{copy_metadata, readonly},
+    Url,
+};
 use thiserror;
 
-use ::parking_lot::Mutex;
+use helix_core::diagnostic::{DiagnosticTag, NumberOrString};
+use parking_lot::Mutex;
 use serde::de::{self, Deserialize, Deserializer};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -205,7 +214,7 @@ pub struct Document {
     pub(crate) modified_since_accessed: bool,
 
     pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) language_servers: HashMap<LanguageServerName, Arc<Client>>,
+    pub(crate) language_servers: HashMap<LanguageServerName, Arc<LanguageServer>>,
 
     diff_handle: Option<DiffHandle>,
     version_control_head: Option<Arc<ArcSwap<Box<str>>>>,
@@ -255,7 +264,7 @@ pub struct DocumentLink {
     /// Character offsets in the document for the link range.
     pub start: usize,
     pub end: usize,
-    pub link: lsp::DocumentLink,
+    pub link: lsp::types::DocumentLink,
     pub language_server_id: LanguageServerId,
 }
 
@@ -743,9 +752,6 @@ where
     *mut_ref = f(mem::take(mut_ref));
 }
 
-use helix_lsp::{lsp, Client, LanguageServerId, LanguageServerName};
-use helix_stdx::Url;
-
 impl Document {
     pub fn from(
         text: Rope,
@@ -902,10 +908,7 @@ impl Document {
             .language_config()
             .and_then(|c| c.formatter.as_ref())
             .and_then(|formatter| {
-                Some((
-                    helix_stdx::env::which(&formatter.command).ok()?,
-                    &formatter.args,
-                ))
+                Some((stdx::env::which(&formatter.command).ok()?, &formatter.args))
             })
         {
             log::debug!(
@@ -988,13 +991,13 @@ impl Document {
 
         let text = self.text.clone();
         if let Some(language_server) = self
-            .language_servers_with_feature(LanguageServerFeature::Format)
+            .language_servers_with_feature(LanguageServerFeature::DocumentFormatting)
             .next()
         {
             let offset_encoding = language_server.offset_encoding();
             if let Some(request) = language_server.text_document_formatting(
                 self.identifier(),
-                lsp::FormattingOptions {
+                FormattingOptions {
                     tab_size: self.tab_width() as u32,
                     insert_spaces: matches!(self.indent_style, IndentStyle::Spaces(_)),
                     ..Default::default()
@@ -1009,12 +1012,14 @@ impl Document {
                             Default::default()
                         })
                         .unwrap_or_default();
-                    Ok(helix_lsp::util::generate_transaction_from_edits(
+
+                    Ok(lsp::util::generate_transaction_from_edits(
                         &text,
                         edits,
                         offset_encoding,
                     ))
                 };
+
                 return Some(fut.boxed());
             }
         }
@@ -1079,7 +1084,7 @@ impl Document {
         }
 
         let path = match path {
-            Some(path) => helix_stdx::path::canonicalize(path),
+            Some(path) => stdx::path::canonicalize(path),
             None => {
                 if self.path.is_none() {
                     bail!("Can't save with no path set!");
@@ -1149,7 +1154,7 @@ impl Document {
             }
 
             // Assume it is a hardlink to prevent data loss if the metadata cant be read (e.g. on certain Windows configurations)
-            let is_hardlink = helix_stdx::faccess::hardlink_count(&write_path).unwrap_or(2) > 1;
+            let is_hardlink = stdx::faccess::hardlink_count(&write_path).unwrap_or(2) > 1;
             let is_symlink = match tokio::fs::symlink_metadata(&write_path).await {
                 Ok(meta) => meta.is_symlink(),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -1413,7 +1418,7 @@ impl Document {
     /// observers (like LSP), in most cases `Editor::set_doc_path`
     /// should be used instead
     pub fn set_path(&mut self, path: Option<&Path>) {
-        let path = path.map(helix_stdx::path::canonicalize);
+        let path = path.map(stdx::path::canonicalize);
 
         // `take` to remove any prior relative path that may have existed.
         // This will get set in `relative_path()`.
@@ -2030,51 +2035,66 @@ impl Document {
             .unwrap_or_else(|| self.config.load().path_completion)
     }
 
-    /// maintains the order as configured in the language_servers TOML array
-    pub fn language_servers(&self) -> impl Iterator<Item = &helix_lsp::Client> {
-        self.language_config().into_iter().flat_map(move |config| {
-            config.language_servers.iter().filter_map(move |features| {
-                let ls = &**self.language_servers.get(&features.name)?;
-                if ls.is_initialized() {
-                    Some(ls)
-                } else {
-                    None
-                }
+    /// Maintains the order as configured in the `language_servers` TOML array
+    pub fn language_servers(&self) -> impl Iterator<Item = &Arc<LanguageServer>> {
+        let document = self;
+
+        document
+            .language_config()
+            .into_iter()
+            .flat_map(move |config| {
+                config.language_servers.iter().filter_map(move |features| {
+                    let language_server = document.language_servers.get(&features.name)?;
+
+                    if language_server.is_initialized() {
+                        Some(language_server)
+                    } else {
+                        None
+                    }
+                })
             })
-        })
     }
 
-    pub fn remove_language_server_by_name(&mut self, name: &str) -> Option<Arc<Client>> {
+    pub fn remove_language_server_by_name(&mut self, name: &str) -> Option<Arc<LanguageServer>> {
         self.language_servers.remove(name)
     }
 
     pub fn language_servers_with_feature(
         &self,
         feature: LanguageServerFeature,
-    ) -> impl Iterator<Item = &helix_lsp::Client> {
-        self.language_config().into_iter().flat_map(move |config| {
-            config.language_servers.iter().filter_map(move |features| {
-                let ls = &**self.language_servers.get(&features.name)?;
-                if ls.is_initialized()
-                    && ls.supports_feature(feature)
-                    && features.has_feature(feature)
-                {
-                    Some(ls)
-                } else {
-                    None
-                }
+    ) -> impl Iterator<Item = &Arc<LanguageServer>> {
+        let document = self;
+
+        document
+            .language_config()
+            .into_iter()
+            .flat_map(move |config| {
+                config.language_servers.iter().filter_map(move |features| {
+                    let language_server = document.language_servers.get(&features.name)?;
+
+                    if language_server.is_initialized()
+                        && language_server.supports_feature(feature)
+                        && features.has_feature(feature)
+                    {
+                        Some(language_server)
+                    } else {
+                        None
+                    }
+                })
             })
-        })
     }
 
     pub fn supports_language_server(&self, id: LanguageServerId) -> bool {
-        self.language_servers().any(|l| l.id() == id)
+        let document = self;
+
+        document
+            .language_servers()
+            .any(|language_server| language_server.id() == id)
     }
 
     pub fn servers_to_load(&self) -> bool {
         self.language_config()
-            .map(|lang| !lang.language_servers.is_empty() || lang.debugger.is_some())
-            .unwrap_or(false)
+            .is_some_and(|lang| !lang.language_servers.is_empty() || lang.debugger.is_some())
     }
 
     pub fn diff_handle(&self) -> Option<&DiffHandle> {
@@ -2203,7 +2223,7 @@ impl Document {
             .get_or_init(|| {
                 self.path
                     .as_ref()
-                    .map(|path| helix_stdx::path::get_relative_path(path).to_path_buf())
+                    .map(|path| stdx::path::get_relative_path(path).to_path_buf())
             })
             .as_deref()
     }
@@ -2232,22 +2252,21 @@ impl Document {
     // -- LSP methods
 
     #[inline]
-    pub fn identifier(&self) -> lsp::TextDocumentIdentifier {
-        lsp::TextDocumentIdentifier::new(self.url().unwrap())
+    pub fn identifier(&self) -> TextDocumentIdentifier {
+        TextDocumentIdentifier::new(self.url().unwrap())
     }
 
-    pub fn versioned_identifier(&self) -> lsp::VersionedTextDocumentIdentifier {
-        lsp::VersionedTextDocumentIdentifier::new(self.url().unwrap(), self.version)
+    pub fn versioned_identifier(&self) -> VersionedTextDocumentIdentifier {
+        VersionedTextDocumentIdentifier::new(
+            self.version,
+            TextDocumentIdentifier::new(self.url().unwrap()),
+        )
     }
 
-    pub fn position(
-        &self,
-        view_id: ViewId,
-        offset_encoding: helix_lsp::OffsetEncoding,
-    ) -> lsp::Position {
+    pub fn position(&self, view_id: ViewId, offset_encoding: lsp::OffsetEncoding) -> Position {
         let text = self.text();
 
-        helix_lsp::util::pos_to_lsp_pos(
+        lsp::util::pos_to_lsp_pos(
             text,
             self.selection(view_id).primary().cursor(text.slice(..)),
             offset_encoding,
@@ -2257,9 +2276,9 @@ impl Document {
     pub fn lsp_diagnostic_to_diagnostic(
         text: &Rope,
         language_config: Option<&LanguageConfiguration>,
-        diagnostic: &helix_lsp::lsp::Diagnostic,
+        diagnostic: &lsp::types::Diagnostic,
         provider: DiagnosticProvider,
-        offset_encoding: helix_lsp::OffsetEncoding,
+        offset_encoding: lsp::OffsetEncoding,
     ) -> Option<Diagnostic> {
         use helix_core::diagnostic::{Range, Severity::*};
 
@@ -2280,10 +2299,10 @@ impl Document {
         };
 
         let severity = diagnostic.severity.and_then(|severity| match severity {
-            lsp::DiagnosticSeverity::ERROR => Some(Error),
-            lsp::DiagnosticSeverity::WARNING => Some(Warning),
-            lsp::DiagnosticSeverity::INFORMATION => Some(Info),
-            lsp::DiagnosticSeverity::HINT => Some(Hint),
+            DiagnosticSeverity::Error => Some(Error),
+            DiagnosticSeverity::Warning => Some(Warning),
+            DiagnosticSeverity::Information => Some(Info),
+            DiagnosticSeverity::Hint => Some(Hint),
             severity => {
                 log::error!("unrecognized diagnostic severity: {:?}", severity);
                 None
@@ -2297,12 +2316,11 @@ impl Document {
                 }
             }
         };
-        use helix_core::diagnostic::{DiagnosticTag, NumberOrString};
 
         let code = match diagnostic.code.clone() {
             Some(x) => match x {
-                lsp::NumberOrString::Number(x) => Some(NumberOrString::Number(x)),
-                lsp::NumberOrString::String(x) => Some(NumberOrString::String(x)),
+                Code::Int(x) => Some(NumberOrString::Number(x)),
+                Code::String(x) => Some(NumberOrString::String(x)),
             },
             None => None,
         };
@@ -2311,8 +2329,8 @@ impl Document {
             let new_tags = tags
                 .iter()
                 .filter_map(|tag| match *tag {
-                    lsp::DiagnosticTag::DEPRECATED => Some(DiagnosticTag::Deprecated),
-                    lsp::DiagnosticTag::UNNECESSARY => Some(DiagnosticTag::Unnecessary),
+                    lsp::types::DiagnosticTag::Deprecated => Some(DiagnosticTag::Deprecated),
+                    lsp::types::DiagnosticTag::Unnecessary => Some(DiagnosticTag::Unnecessary),
                     _ => None,
                 })
                 .collect();
@@ -2332,7 +2350,10 @@ impl Document {
             starts_at_word,
             zero_width: start == end,
             line: diagnostic.range.start.line as usize,
-            message: diagnostic.message.clone(),
+            message: match diagnostic.message.clone() {
+                Message::String(message) => message,
+                Message::MarkupContent(_) => todo!(),
+            },
             severity,
             code,
             tags,
@@ -2624,12 +2645,13 @@ impl Display for FormatterError {
 #[cfg(test)]
 mod test {
     use arc_swap::ArcSwap;
+    use lsp::types::TextDocumentContentChangeEvent;
 
     use super::*;
 
     #[test]
     fn changeset_to_changes_ignore_line_endings() {
-        use helix_lsp::{lsp, Client, OffsetEncoding};
+        use lsp::{LanguageServer, OffsetEncoding};
         let text = Rope::from("hello\r\nworld");
         let mut doc = Document::from(
             text,
@@ -2644,7 +2666,7 @@ mod test {
             Transaction::change(doc.text(), vec![(5, 7, Some("\n".into()))].into_iter());
         let old_doc = doc.text().clone();
         doc.apply(&transaction, view);
-        let changes = Client::changeset_to_changes(
+        let changes = LanguageServer::changeset_to_changes(
             &old_doc,
             doc.text(),
             transaction.changes(),
@@ -2655,20 +2677,25 @@ mod test {
 
         assert_eq!(
             changes,
-            &[lsp::TextDocumentContentChangeEvent {
-                range: Some(lsp::Range::new(
-                    lsp::Position::new(0, 5),
-                    lsp::Position::new(1, 0)
-                )),
-                text: "\n".into(),
-                range_length: None,
-            }]
+            &[
+                lsp::types::TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                    lsp::types::TextDocumentContentChangePartial {
+                        range: lsp::types::Range::new(
+                            lsp::types::Position::new(0, 5),
+                            lsp::types::Position::new(1, 0)
+                        ),
+                        text: "\n".into(),
+                        #[expect(deprecated)]
+                        range_length: None,
+                    }
+                )
+            ]
         );
     }
 
     #[test]
     fn changeset_to_changes() {
-        use helix_lsp::{lsp, Client, OffsetEncoding};
+        use lsp::{LanguageServer, OffsetEncoding};
         let text = Rope::from("hello");
         let mut doc = Document::from(
             text,
@@ -2684,7 +2711,7 @@ mod test {
         let transaction = Transaction::insert(doc.text(), doc.selection(view), " world".into());
         let old_doc = doc.text().clone();
         doc.apply(&transaction, view);
-        let changes = Client::changeset_to_changes(
+        let changes = LanguageServer::changeset_to_changes(
             &old_doc,
             doc.text(),
             transaction.changes(),
@@ -2693,14 +2720,19 @@ mod test {
 
         assert_eq!(
             changes,
-            &[lsp::TextDocumentContentChangeEvent {
-                range: Some(lsp::Range::new(
-                    lsp::Position::new(0, 5),
-                    lsp::Position::new(0, 5)
-                )),
-                text: " world".into(),
-                range_length: None,
-            }]
+            &[
+                lsp::types::TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                    lsp::types::TextDocumentContentChangePartial {
+                        range: lsp::types::Range::new(
+                            lsp::types::Position::new(0, 5),
+                            lsp::types::Position::new(0, 5)
+                        ),
+                        text: " world".into(),
+                        #[expect(deprecated)]
+                        range_length: None,
+                    }
+                )
+            ]
         );
 
         // delete
@@ -2708,7 +2740,7 @@ mod test {
         let transaction = transaction.invert(&old_doc);
         let old_doc = doc.text().clone();
         doc.apply(&transaction, view);
-        let changes = Client::changeset_to_changes(
+        let changes = LanguageServer::changeset_to_changes(
             &old_doc,
             doc.text(),
             transaction.changes(),
@@ -2723,14 +2755,19 @@ mod test {
         // (0, 5)-(0, 11)
         assert_eq!(
             changes,
-            &[lsp::TextDocumentContentChangeEvent {
-                range: Some(lsp::Range::new(
-                    lsp::Position::new(0, 5),
-                    lsp::Position::new(0, 11)
-                )),
-                text: "".into(),
-                range_length: None,
-            }]
+            &[
+                lsp::types::TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                    lsp::types::TextDocumentContentChangePartial {
+                        range: lsp::types::Range::new(
+                            lsp::types::Position::new(0, 5),
+                            lsp::types::Position::new(0, 11)
+                        ),
+                        text: String::new(),
+                        #[expect(deprecated)]
+                        range_length: None,
+                    }
+                )
+            ]
         );
 
         // replace
@@ -2745,7 +2782,7 @@ mod test {
         // aeilou
         let old_doc = doc.text().clone();
         doc.apply(&transaction, view);
-        let changes = Client::changeset_to_changes(
+        let changes = LanguageServer::changeset_to_changes(
             &old_doc,
             doc.text(),
             transaction.changes(),
@@ -2760,27 +2797,33 @@ mod test {
                 // ----
                 //
                 // aeillo
-                lsp::TextDocumentContentChangeEvent {
-                    range: Some(lsp::Range::new(
-                        lsp::Position::new(0, 0),
-                        lsp::Position::new(0, 2)
-                    )),
-                    text: "aei".into(),
-                    range_length: None,
-                },
+                TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                    lsp::types::TextDocumentContentChangePartial {
+                        range: lsp::types::Range::new(
+                            lsp::types::Position::new(0, 0),
+                            lsp::types::Position::new(0, 2)
+                        ),
+                        text: "aei".into(),
+                        #[expect(deprecated)]
+                        range_length: None,
+                    }
+                ),
                 // 0 1 2 3 4 5 6
                 // |a|e|i|l|l|o|
                 //         -----
                 //
                 // aeilou
-                lsp::TextDocumentContentChangeEvent {
-                    range: Some(lsp::Range::new(
-                        lsp::Position::new(0, 4),
-                        lsp::Position::new(0, 6)
-                    )),
-                    text: "ou".into(),
-                    range_length: None,
-                }
+                TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+                    lsp::types::TextDocumentContentChangePartial {
+                        range: lsp::types::Range::new(
+                            lsp::types::Position::new(0, 4),
+                            lsp::types::Position::new(0, 6),
+                        ),
+                        text: "ou".into(),
+                        #[expect(deprecated)]
+                        range_length: None,
+                    },
+                )
             ]
         );
     }
@@ -2854,7 +2897,7 @@ mod test {
 
                 let text = Rope::from_str(&std::fs::read_to_string(path).unwrap());
                 let mut buf: Vec<u8> = Vec::new();
-                helix_lsp::block_on(to_writer(&mut buf, (encoding, false), &text)).unwrap();
+                lsp::block_on(to_writer(&mut buf, (encoding, false), &text)).unwrap();
 
                 let expectation = std::fs::read(ref_path).unwrap();
                 assert_eq!(buf, expectation);

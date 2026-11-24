@@ -3,6 +3,7 @@ use std::{fmt, sync::Arc};
 
 pub use helix_stdx::range::Range;
 use serde::{Deserialize, Serialize};
+use sonic_rs::Value;
 
 /// Describes the severity level of a [`Diagnostic`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -43,7 +44,7 @@ pub struct Diagnostic {
     pub provider: DiagnosticProvider,
     pub tags: Vec<DiagnosticTag>,
     pub source: Option<String>,
-    pub data: Option<serde_json::Value>,
+    pub data: Option<Value>,
 }
 
 /// The source of a diagnostic.
@@ -68,10 +69,11 @@ pub enum DiagnosticProvider {
 }
 
 impl DiagnosticProvider {
-    pub fn language_server_id(&self) -> Option<LanguageServerId> {
+    #[inline]
+    #[must_use]
+    pub const fn language_server_id(&self) -> Option<LanguageServerId> {
         match self {
             Self::Lsp { server_id, .. } => Some(*server_id),
-            // _ => None,
         }
     }
 }

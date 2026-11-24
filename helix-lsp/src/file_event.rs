@@ -1,9 +1,10 @@
-use std::{collections::HashMap, path::PathBuf, sync::Weak};
-
+use crate::{LanguageServer, LanguageServerId};
 use globset::{GlobBuilder, GlobSetBuilder};
-use tokio::sync::mpsc;
-
-use crate::{lsp, Client, LanguageServerId};
+use log::{debug, warn};
+use std::{collections::HashMap, path::PathBuf, sync::Weak};
+use stdx::Url;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use types::{DidChangeWatchedFilesRegistrationOptions, FileChangeType, FileEvent, GlobPattern};
 
 enum Event {
     FileChanged {
@@ -11,9 +12,9 @@ enum Event {
     },
     Register {
         client_id: LanguageServerId,
-        client: Weak<Client>,
+        client: Weak<LanguageServer>,
         registration_id: String,
-        options: lsp::DidChangeWatchedFilesRegistrationOptions,
+        options: DidChangeWatchedFilesRegistrationOptions,
     },
     Unregister {
         client_id: LanguageServerId,
@@ -26,15 +27,15 @@ enum Event {
 
 #[derive(Default)]
 struct ClientState {
-    client: Weak<Client>,
+    client: Weak<LanguageServer>,
     registered: HashMap<String, globset::GlobSet>,
 }
 
-/// The Handler uses a dedicated tokio task to respond to file change events by
+/// The Handler uses a dedicated tokio task to respond to file-change events by
 /// forwarding changes to LSPs that have registered for notifications with a
 /// matching glob.
 ///
-/// When an LSP registers for the DidChangeWatchedFiles notification, the
+/// When an LSP registers for the `DidChangeWatchedFiles` notification, the
 /// Handler is notified by sending the registration details in addition to a
 /// weak reference to the LSP client. This is done so that the Handler can have
 /// access to the client without preventing the client from being dropped if it
@@ -51,6 +52,7 @@ impl Default for Handler {
 }
 
 impl Handler {
+    #[must_use]
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Self::run(rx));
@@ -60,9 +62,9 @@ impl Handler {
     pub fn register(
         &self,
         client_id: LanguageServerId,
-        client: Weak<Client>,
+        client: Weak<LanguageServer>,
         registration_id: String,
-        options: lsp::DidChangeWatchedFilesRegistrationOptions,
+        options: DidChangeWatchedFilesRegistrationOptions,
     ) {
         let _ = self.tx.send(Event::Register {
             client_id,
@@ -87,12 +89,13 @@ impl Handler {
         let _ = self.tx.send(Event::RemoveClient { client_id });
     }
 
-    async fn run(mut rx: mpsc::UnboundedReceiver<Event>) {
+    async fn run(mut rx: UnboundedReceiver<Event>) {
         let mut state: HashMap<LanguageServerId, ClientState> = HashMap::new();
+
         while let Some(event) = rx.recv().await {
             match event {
                 Event::FileChanged { path } => {
-                    log::debug!("Received file event for {:?}", &path);
+                    debug!("Received file event for {}", path.display());
 
                     state.retain(|id, client_state| {
                         if !client_state
@@ -102,24 +105,29 @@ impl Handler {
                         {
                             return true;
                         }
+
                         let Some(client) = client_state.client.upgrade() else {
-                            log::warn!("LSP client was dropped: {id}");
+                            warn!("LSP client was dropped: {id}");
                             return false;
                         };
-                        let Ok(uri) = lsp::Url::from_file_path(&path) else {
+
+                        let Ok(uri) = Url::from_file_path(&path) else {
                             return true;
                         };
-                        log::debug!(
+
+                        debug!(
                             "Sending didChangeWatchedFiles notification to client '{}'",
                             client.name()
                         );
-                        client.did_change_watched_files(vec![lsp::FileEvent {
+
+                        client.did_change_watched_files(vec![FileEvent {
                             uri,
-                            // We currently always send the CHANGED state
+                            // We currently always send the Changed state
                             // since we don't actually have more context at
                             // the moment.
-                            typ: lsp::FileChangeType::CHANGED,
+                            kind: FileChangeType::Changed,
                         }]);
+
                         true
                     });
                 }
@@ -129,23 +137,23 @@ impl Handler {
                     registration_id,
                     options: ops,
                 } => {
-                    log::debug!(
-                        "Registering didChangeWatchedFiles for client '{}' with id '{}'",
-                        client_id,
-                        registration_id
+                    debug!(
+                        "Registering didChangeWatchedFiles for client '{client_id}' with id '{registration_id}'"
                     );
 
                     let entry = state.entry(client_id).or_default();
                     entry.client = client;
 
                     let mut builder = GlobSetBuilder::new();
+
                     for watcher in ops.watchers {
-                        if let lsp::GlobPattern::String(pattern) = watcher.glob_pattern {
-                            if let Ok(glob) = GlobBuilder::new(&pattern).build() {
-                                builder.add(glob);
-                            }
+                        if let GlobPattern::Pattern(pattern) = watcher.glob_pattern
+                            && let Ok(glob) = GlobBuilder::new(&pattern).build()
+                        {
+                            builder.add(glob);
                         }
                     }
+
                     match builder.build() {
                         Ok(globset) => {
                             entry.registered.insert(registration_id, globset);
@@ -157,9 +165,7 @@ impl Handler {
                             if entry.registered.is_empty() {
                                 state.remove(&client_id);
                             }
-                            log::warn!(
-                                "Unable to build globset for LSP didChangeWatchedFiles {err}"
-                            )
+                            warn!("Unable to build globset for LSP didChangeWatchedFiles {err}");
                         }
                     }
                 }
@@ -167,11 +173,10 @@ impl Handler {
                     client_id,
                     registration_id,
                 } => {
-                    log::debug!(
-                        "Unregistering didChangeWatchedFiles with id '{}' for client '{}'",
-                        registration_id,
-                        client_id
+                    debug!(
+                        "Unregistering didChangeWatchedFiles with id '{registration_id}' for client '{client_id}'"
                     );
+
                     if let Some(client_state) = state.get_mut(&client_id) {
                         client_state.registered.remove(&registration_id);
                         if client_state.registered.is_empty() {
@@ -180,7 +185,7 @@ impl Handler {
                     }
                 }
                 Event::RemoveClient { client_id } => {
-                    log::debug!("Removing LSP client: {client_id}");
+                    debug!("Removing LSP client: {client_id}");
                     state.remove(&client_id);
                 }
             }

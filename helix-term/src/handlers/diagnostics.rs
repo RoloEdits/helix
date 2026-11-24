@@ -1,4 +1,9 @@
 use futures_util::stream::FuturesUnordered;
+use log::error;
+use lsp::types::{
+    DiagnosticServerCancellationData, DocumentDiagnosticReport, FullDocumentDiagnosticReport,
+    RelatedFullDocumentDiagnosticReport,
+};
 use std::collections::HashSet;
 use std::mem;
 use std::time::Duration;
@@ -9,7 +14,6 @@ use helix_core::diagnostic::DiagnosticProvider;
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_core::Uri;
 use helix_event::{cancelable_future, register_hook, send_blocking};
-use helix_lsp::{lsp, LanguageServerId};
 use helix_view::document::Mode;
 use helix_view::events::{
     DiagnosticsDidChange, DocumentDidChange, DocumentDidOpen, LanguageServerInitialized,
@@ -18,6 +22,7 @@ use helix_view::handlers::diagnostics::DiagnosticEvent;
 use helix_view::handlers::lsp::{PullAllDocumentsDiagnosticsEvent, PullDiagnosticsEvent};
 use helix_view::handlers::Handlers;
 use helix_view::{DocumentId, Editor};
+use lsp::LanguageServerId;
 
 use crate::events::OnModeSwitch;
 use crate::job;
@@ -43,7 +48,7 @@ pub(super) fn register_hooks(handlers: &Handlers) {
     register_hook!(move |event: &mut DocumentDidChange<'_>| {
         if event
             .doc
-            .has_language_server_with_feature(LanguageServerFeature::PullDiagnostics)
+            .has_language_server_with_feature(LanguageServerFeature::Diagnostic)
             && !event.ghost_transaction
         {
             // Cancel the ongoing request, if present.
@@ -53,20 +58,19 @@ pub(super) fn register_hooks(handlers: &Handlers) {
 
             let inter_file_dependencies_language_servers = event
                 .doc
-                .language_servers_with_feature(LanguageServerFeature::PullDiagnostics)
+                .language_servers_with_feature(LanguageServerFeature::Diagnostic)
                 .filter(|language_server| {
                     language_server
                         .capabilities()
                         .diagnostic_provider
                         .as_ref()
                         .is_some_and(|diagnostic_provider| match diagnostic_provider {
-                            lsp::DiagnosticServerCapabilities::Options(options) => {
+                            lsp::types::DiagnosticProvider::DiagnosticOptions(options) => {
                                 options.inter_file_dependencies
                             }
-
-                            lsp::DiagnosticServerCapabilities::RegistrationOptions(options) => {
-                                options.diagnostic_options.inter_file_dependencies
-                            }
+                            lsp::types::DiagnosticProvider::DiagnosticRegistrationOptions(
+                                options,
+                            ) => options.diagnostic_options.inter_file_dependencies,
                         })
                 })
                 .map(|language_server| language_server.id())
@@ -168,29 +172,25 @@ fn request_document_diagnostics_for_language_servers(
         return;
     };
 
-    let cancel = doc.pull_diagnostic_controller.restart();
-
     let mut futures: FuturesUnordered<_> = language_servers
         .iter()
-        .filter_map(|x| doc.language_servers().find(|y| &y.id() == x))
+        .filter_map(|&id| {
+            doc.language_servers()
+                .find(|language_server| language_server.id() == id)
+        })
         .filter_map(|language_server| {
             let language_server_id = language_server.id();
-            let future = language_server.text_document_diagnostic(
-                doc.identifier(),
-                doc.previous_diagnostic_ids
-                    .get(&language_server_id)
-                    .cloned(),
-            )?;
+            let uri = doc.uri()?;
 
             let identifier = language_server
                 .capabilities()
                 .diagnostic_provider
                 .as_ref()
                 .and_then(|diagnostic_provider| match diagnostic_provider {
-                    lsp::DiagnosticServerCapabilities::Options(options) => {
+                    lsp::types::DiagnosticProvider::DiagnosticOptions(options) => {
                         options.identifier.clone()
                     }
-                    lsp::DiagnosticServerCapabilities::RegistrationOptions(options) => {
+                    lsp::types::DiagnosticProvider::DiagnosticRegistrationOptions(options) => {
                         options.diagnostic_options.identifier.clone()
                     }
                 });
@@ -199,13 +199,15 @@ fn request_document_diagnostics_for_language_servers(
                 server_id: language_server_id,
                 identifier,
             };
-            let uri = doc.uri()?;
 
-            Some(async move {
-                let result = future.await;
+            let document_diagnostics = language_server.text_document_diagnostic(
+                doc.identifier(),
+                doc.previous_diagnostic_ids
+                    .get(&language_server_id)
+                    .cloned(),
+            )?;
 
-                (result, provider, uri)
-            })
+            Some(async move { (document_diagnostics.await, provider, uri) })
         })
         .collect();
 
@@ -213,39 +215,42 @@ fn request_document_diagnostics_for_language_servers(
         return;
     }
 
+    let cancel = doc.pull_diagnostic_controller.restart();
+
     tokio::spawn(async move {
         let mut retry_language_servers = HashSet::new();
+
         loop {
             match cancelable_future(futures.next(), &cancel).await {
                 Some(Some((Ok(result), provider, uri))) => {
                     job::dispatch(move |editor, _| {
-                        handle_pull_diagnostics_response(editor, result, provider, uri, doc_id);
+                        handle_pull_diagnostics_response(editor, result, &provider, uri, doc_id);
                     })
                     .await;
                 }
-                Some(Some((Err(err), DiagnosticProvider::Lsp { server_id, .. }, _))) => {
-                    let parsed_cancellation_data = if let helix_lsp::Error::Rpc(error) = err {
-                        error.data.and_then(|data| {
-                            serde_json::from_value::<lsp::DiagnosticServerCancellationData>(data)
-                                .ok()
-                        })
-                    } else {
-                        log::error!("Pull diagnostic request failed: {err}");
-                        continue;
-                    };
-                    if parsed_cancellation_data.is_some_and(|data| data.retrigger_request) {
+                Some(Some((Err(err), DiagnosticProvider::Lsp { server_id, .. }, _))) => match err {
+                    lsp::Error::Rpc(error)
+                        if let Some(data) = &error.data
+                            && let Ok(cancel) =
+                                sonic_rs::from_value::<DiagnosticServerCancellationData>(data)
+                            && cancel.retrigger_request =>
+                    {
                         retry_language_servers.insert(server_id);
+                        continue;
                     }
-                }
+                    _ => {
+                        error!("Pull diagnostic request failed: {err}");
+                        continue;
+                    }
+                },
                 Some(None) => break,
-                // The request was cancelled.
+                // The request was canceled.
                 None => return,
             }
         }
 
         if !retry_language_servers.is_empty() {
             tokio::time::sleep(Duration::from_millis(500)).await;
-
             job::dispatch(move |editor, _| {
                 request_document_diagnostics_for_language_servers(
                     editor,
@@ -279,7 +284,7 @@ pub fn request_document_diagnostics(editor: &mut Editor, doc_id: DocumentId) {
     };
 
     let language_servers = doc
-        .language_servers_with_feature(LanguageServerFeature::PullDiagnostics)
+        .language_servers_with_feature(LanguageServerFeature::Diagnostic)
         .map(|language_servers| language_servers.id())
         .collect();
 
@@ -288,43 +293,41 @@ pub fn request_document_diagnostics(editor: &mut Editor, doc_id: DocumentId) {
 
 fn handle_pull_diagnostics_response(
     editor: &mut Editor,
-    result: lsp::DocumentDiagnosticReportResult,
-    provider: DiagnosticProvider,
+    result: DocumentDiagnosticReport,
+    provider: &DiagnosticProvider,
     uri: Uri,
     document_id: DocumentId,
 ) {
+    // TODO: Check that this works as expected.
     match result {
-        lsp::DocumentDiagnosticReportResult::Report(report) => {
-            let result_id = match report {
-                lsp::DocumentDiagnosticReport::Full(report) => {
-                    editor.handle_lsp_diagnostics(
-                        &provider,
-                        uri,
-                        None,
-                        report.full_document_diagnostic_report.items,
-                    );
-
-                    report.full_document_diagnostic_report.result_id
-                }
-                lsp::DocumentDiagnosticReport::Unchanged(report) => {
-                    Some(report.unchanged_document_diagnostic_report.result_id)
-                }
-            };
+        DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(
+            RelatedFullDocumentDiagnosticReport {
+                full_document_diagnostic_report:
+                    FullDocumentDiagnosticReport {
+                        result_id,
+                        items: diagnostics,
+                    },
+                ..
+            },
+        ) => {
+            editor.handle_lsp_diagnostics(provider, uri, None, diagnostics);
 
             if let Some(doc) = editor.document_mut(document_id) {
-                let server_id = provider
+                let language_server_id = provider
                     .language_server_id()
-                    .expect("pull diagnostics always originate from an LSP");
+                    .expect("Pull diagnostics always originate from an LSP");
+
                 match result_id {
                     Some(result_id) => {
-                        doc.previous_diagnostic_ids.insert(server_id, result_id);
+                        doc.previous_diagnostic_ids
+                            .insert(language_server_id, result_id);
                     }
                     None => {
-                        doc.previous_diagnostic_ids.remove(&server_id);
+                        doc.previous_diagnostic_ids.remove(&language_server_id);
                     }
                 }
-            };
+            }
         }
-        lsp::DocumentDiagnosticReportResult::Partial(_) => {}
-    };
+        DocumentDiagnosticReport::RelatedUnchangedDocumentDiagnosticReport(_) => {}
+    }
 }

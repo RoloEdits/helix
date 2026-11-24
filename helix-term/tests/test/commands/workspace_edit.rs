@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use helix_lsp::{lsp, OffsetEncoding};
 use helix_term::application::Application;
+use lsp::OffsetEncoding;
 use serde_json::json;
 
 use super::*;
 
 fn apply(app: &mut Application, ops: serde_json::Value) -> bool {
-    let edit: lsp::WorkspaceEdit =
+    let edit: lsp::types::WorkspaceEdit =
         serde_json::from_value(json!({ "documentChanges": ops })).unwrap();
     app.editor
         .apply_workspace_edit(OffsetEncoding::Utf16, &edit)
@@ -15,7 +15,7 @@ fn apply(app: &mut Application, ops: serde_json::Value) -> bool {
 }
 
 fn uri(path: &Path) -> String {
-    lsp::Url::from_file_path(path).unwrap().to_string()
+    lsp::types::Uri::from_file_path(path).unwrap().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
