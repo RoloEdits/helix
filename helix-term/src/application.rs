@@ -1,22 +1,33 @@
 use arc_swap::{access::Map, ArcSwap};
 use futures_util::Stream;
-use helix_core::{diagnostic::Severity, pos_at_coords, syntax, Range, Selection};
-use helix_lsp::{
-    lsp::{self, notification::Notification},
-    util::lsp_range_to_range,
-    LanguageServerId, LspProgressMap,
-};
-use helix_stdx::path::get_relative_path;
+use helix_core::{diagnostic::Severity, pos_at_coords, syntax, Range, Selection, Uri};
 use helix_view::{
     align_view,
     document::{DocumentOpenError, DocumentSavedEventResult},
     editor::{ConfigEvent, EditorEvent},
+    events::{LanguageServerExited, LanguageServerInitialized},
     graphics::Rect,
     theme,
     tree::Layout,
     Align, Editor,
 };
-use serde_json::json;
+use lsp::{
+    jsonrpc::{self, ErrorCode, Message, Notification, Params, Response, ResultOrError},
+    types::{
+        notification::{
+            DidChangeWatchedFilesNotification, ExitNotification, InitializedNotification,
+            NotificationMethod,
+        },
+        request::{RequestMethod, WorkspaceConfigurationResult, WorkspaceFoldersResult},
+        ApplyWorkspaceEditResult, MessageActionItem, MessageType, ProgressParams,
+        ShowDocumentParams, ShowDocumentResult, WorkDoneProgressBegin, WorkDoneProgressEnd,
+        WorkDoneProgressReport,
+    },
+    util::lsp_range_to_range,
+    LanguageServerId, LspProgressMap,
+};
+use sonic_rs::JsonValueTrait as _;
+use stdx::path::get_relative_path;
 use tui::backend::Backend;
 
 use crate::{
@@ -30,6 +41,7 @@ use crate::{
 };
 
 use log::{debug, error, info, warn};
+use std::fmt::Write as _;
 use std::{
     io::{stdin, IsTerminal},
     path::Path,
@@ -485,14 +497,14 @@ impl Application {
                     .theme_loader
                     .load(theme)
                     .map_err(|e| {
-                        log::warn!("failed to load theme `{}` - {}", theme, e);
+                        warn!("failed to load theme `{}` - {}", theme, e);
                         e
                     })
                     .ok()
                     .filter(|theme| {
                         let colors_ok = true_color || theme.is_16_color();
                         if !colors_ok {
-                            log::warn!(
+                            warn!(
                                 "loaded theme `{}` but cannot use it because true color \
                                 support is not enabled",
                                 theme.name()
@@ -658,34 +670,44 @@ impl Application {
 
     #[inline(always)]
     pub async fn handle_editor_event(&mut self, event: EditorEvent) -> bool {
-        log::debug!("received editor event: {:?}", event);
+        let application = self;
+
+        debug!("received editor event: {:?}", event);
 
         match event {
             EditorEvent::DocumentSaved(event) => {
-                self.handle_document_write(event);
-                self.render().await;
+                application.handle_document_write(event);
+                application.render().await;
             }
             EditorEvent::ConfigEvent(event) => {
-                self.handle_config_events(event);
-                self.render().await;
+                application.handle_config_events(event);
+                application.render().await;
             }
-            EditorEvent::LanguageServerMessage((id, call)) => {
-                self.handle_language_server_message(call, id).await;
-                // limit render calls for fast language server messages
+            EditorEvent::LanguageServerMessage((id, message)) => {
+                application
+                    .handle_language_server_message(id, message)
+                    .await;
+                // PERF:
+                // Limit render calls for fast language server messages.
                 helix_event::request_redraw();
             }
             EditorEvent::DebuggerEvent((id, payload)) => {
-                let needs_render = self.editor.handle_debugger_message(id, payload).await;
+                let needs_render = application
+                    .editor
+                    .handle_debugger_message(id, payload)
+                    .await;
+
                 if needs_render {
-                    self.render().await;
+                    application.render().await;
                 }
             }
             EditorEvent::Redraw => {
-                self.render().await;
+                application.render().await;
             }
             EditorEvent::IdleTimer => {
-                self.editor.clear_idle_timer();
-                self.handle_idle_timeout().await;
+                application.editor.clear_idle_timer();
+
+                application.handle_idle_timeout().await;
 
                 #[cfg(feature = "integration")]
                 {
@@ -774,459 +796,771 @@ impl Application {
         }
     }
 
+    #[allow(clippy::too_many_lines, clippy::unused_async)]
+    #[expect(clippy::missing_panics_doc, clippy::future_not_send)]
     pub async fn handle_language_server_message(
         &mut self,
-        call: helix_lsp::Call,
-        server_id: LanguageServerId,
+        language_server_id: LanguageServerId,
+        message: Message,
     ) {
-        use helix_lsp::{Call, MethodCall, Notification};
+        let application = self;
 
         macro_rules! language_server {
-            () => {
-                match self.editor.language_server_by_id(server_id) {
+            ($id:expr) => {
+                match application.editor.language_server_by_id($id) {
                     Some(language_server) => language_server,
                     None => {
-                        warn!("can't find language server with id `{}`", server_id);
+                        std::hint::cold_path();
+                        warn!(
+                            "can't find language server with id `{}`",
+                            language_server_id
+                        );
                         return;
                     }
                 }
             };
         }
 
-        match call {
-            Call::Notification(helix_lsp::jsonrpc::Notification { method, params, .. }) => {
-                let notification = match Notification::parse(&method, params) {
-                    Ok(notification) => notification,
-                    Err(helix_lsp::Error::Unhandled) => {
-                        info!("Ignoring Unhandled notification from Language Server");
-                        return;
-                    }
-                    Err(err) => {
-                        error!(
-                            "Ignoring unknown notification from Language Server: {}",
-                            err
-                        );
-                        return;
-                    }
-                };
+        {
+            let language_server = language_server!(language_server_id);
 
-                match notification {
-                    Notification::Initialized => {
-                        let language_server = language_server!();
+            if stdx::hint::unlikely(!language_server.is_initialized()) {
+                match message {
+                    Message::Response {
+                        jsonrpc: _,
+                        id,
+                        method: RequestMethod::Initialize,
+                        result,
+                    } => match result {
+                        ResultOrError::Result { result } => {
+                            language_server.notify(Notification::new::<InitializedNotification>());
 
-                        // Trigger a workspace/didChangeConfiguration notification after initialization.
-                        // This might not be required by the spec but Neovim does this as well, so it's
-                        // probably a good idea for compatibility.
-                        if let Some(config) = language_server.config() {
-                            language_server.did_change_configuration(config.clone());
-                        }
+                            // TODO:
+                            // - set `language_server.connection.is_initialized` to true.
+                            //  - This should be fine to set right away as the server will
+                            //    process the messages in order, with the notification being
+                            //    sent before other messages here.
+                            // - `didOpen` for all docs (currently an event); can do here now.
+                            // - set `ServerCapabilities` in language_server.
+                            // - send `Initialized` notification (this can only ever be sent once).
+                            // - `language_server.set_capabilities(capabilities)`
+                            // - `language_server.set_offset_encoding(offset_encoding)`
 
-                        helix_event::dispatch(helix_view::events::LanguageServerInitialized {
-                            editor: &mut self.editor,
-                            server_id,
-                        });
-                    }
-                    Notification::PublishDiagnostics(params) => {
-                        let uri = match helix_core::Uri::try_from(params.uri) {
-                            Ok(uri) => uri,
-                            Err(err) => {
-                                log::error!("{err}");
-                                return;
+                            // Trigger a `workspace/didChangeConfiguration` notification after initialization.
+                            //
+                            // This might not be required by the spec, but Neovim does this as well; it's
+                            // probably a good idea for compatibility.
+                            if let Some(config) = language_server.config() {
+                                language_server.did_change_configuration(config.clone());
                             }
-                        };
-                        let language_server = language_server!();
-                        if !language_server.is_initialized() {
-                            log::error!("Discarding publishDiagnostic notification sent by an uninitialized server: {}", language_server.name());
-                            return;
-                        }
-                        let provider = helix_core::diagnostic::DiagnosticProvider::Lsp {
-                            server_id,
-                            identifier: None,
-                        };
-                        self.editor.handle_lsp_diagnostics(
-                            &provider,
-                            uri,
-                            params.version,
-                            params.diagnostics,
-                        );
-                    }
-                    Notification::ShowMessage(params) => {
-                        self.handle_show_message(params.typ, params.message);
-                    }
-                    Notification::LogMessage(params) => {
-                        log::info!("window/logMessage: {:?}", params);
-                    }
-                    Notification::ProgressMessage(params)
-                        if !self
-                            .compositor
-                            .has_component(std::any::type_name::<ui::Prompt>()) =>
-                    {
-                        let editor_view = self
-                            .compositor
-                            .find::<ui::EditorView>()
-                            .expect("expected at least one EditorView");
-                        let lsp::ProgressParams {
-                            token,
-                            value: lsp::ProgressParamsValue::WorkDone(work),
-                        } = params;
-                        let (title, message, percentage) = match &work {
-                            lsp::WorkDoneProgress::Begin(lsp::WorkDoneProgressBegin {
-                                title,
-                                message,
-                                percentage,
-                                ..
-                            }) => (Some(title), message, percentage),
-                            lsp::WorkDoneProgress::Report(lsp::WorkDoneProgressReport {
-                                message,
-                                percentage,
-                                ..
-                            }) => (None, message, percentage),
-                            lsp::WorkDoneProgress::End(lsp::WorkDoneProgressEnd { message }) => {
-                                if message.is_some() {
-                                    (None, message, &None)
-                                } else {
-                                    self.lsp_progress.end_progress(server_id, &token);
-                                    if !self.lsp_progress.is_progressing(server_id) {
-                                        editor_view.spinners_mut().get_or_create(server_id).stop();
-                                        handlers::diagnostics::request_all_document_diagnostics_for_language_server(
-                                            &mut self.editor,
-                                            server_id,
-                                        );
-                                    }
-                                    self.editor.clear_status();
 
-                                    // we want to render to clear any leftover spinners or messages
-                                    return;
-                                }
-                            }
-                        };
-
-                        if self.editor.config().lsp.display_progress_messages {
-                            let title =
-                                title.or_else(|| self.lsp_progress.title(server_id, &token));
-                            if title.is_some() || percentage.is_some() || message.is_some() {
-                                use std::fmt::Write as _;
-                                let mut status = format!("{}: ", language_server!().name());
-                                if let Some(percentage) = percentage {
-                                    write!(status, "{percentage:>2}% ").unwrap();
-                                }
-                                if let Some(title) = title {
-                                    status.push_str(title);
-                                }
-                                if title.is_some() && message.is_some() {
-                                    status.push_str(" ⋅ ");
-                                }
-                                if let Some(message) = message {
-                                    status.push_str(message);
-                                }
-                                self.editor.set_status(status);
-                            }
-                        }
-
-                        match work {
-                            lsp::WorkDoneProgress::Begin(begin_status) => {
-                                self.lsp_progress
-                                    .begin(server_id, token.clone(), begin_status);
-                            }
-                            lsp::WorkDoneProgress::Report(report_status) => {
-                                self.lsp_progress
-                                    .update(server_id, token.clone(), report_status);
-                            }
-                            lsp::WorkDoneProgress::End(_) => {
-                                self.lsp_progress.end_progress(server_id, &token);
-                                if !self.lsp_progress.is_progressing(server_id) {
-                                    editor_view.spinners_mut().get_or_create(server_id).stop();
-                                    handlers::diagnostics::request_all_document_diagnostics_for_language_server(
-                                        &mut self.editor,
-                                        server_id,
-                                    );
-                                };
-                            }
-                        }
-                    }
-                    Notification::ProgressMessage(_params) => {
-                        // do nothing
-                    }
-                    Notification::Exit => {
-                        let status =
-                            format!("Language server exited: {}", language_server!().name());
-                        self.editor.set_status(status);
-
-                        // LSPs may produce diagnostics for files that haven't been opened in helix,
-                        // we need to clear those and remove the entries from the list if this leads to
-                        // an empty diagnostic list for said files
-                        for diags in self.editor.diagnostics.values_mut() {
-                            diags.retain(|(_, provider)| {
-                                provider.language_server_id() != Some(server_id)
+                            // TODO:
+                            // Some events take longer than others (like workspace diagnostics)
+                            // and can block other events from processing (like document symbols).
+                            //
+                            // Might be worth to handle more things here that can be done quickly, and then leave
+                            // other, longer things to the event system? This would mean we can curate the quickest
+                            // feedback for the user.
+                            helix_event::dispatch(LanguageServerInitialized {
+                                editor: &mut application.editor,
+                                server_id: language_server_id,
                             });
                         }
+                        ResultOrError::Error { error } => todo!(),
+                    },
+                    Message::Response {
+                        jsonrpc: _,
+                        id,
+                        method,
+                        result: ResultOrError::Error { error },
+                    } => {
+                        // TODO:
+                        // Currently `Error` does not include `data; this could
+                        // provide a `retry` here:
+                        //
+                        // (1) show the message provided by the ResponseError to the user
+                        // (2) user selects retry or cancel
+                        // (3) if user selected retry the initialize method is sent again.
+                    }
+                    Message::Notification {
+                        jsonrpc: _,
+                        method: NotificationMethod::WindowShowMessage,
+                        params,
+                    } => {}
+                    Message::Notification {
+                        jsonrpc: _,
+                        method: NotificationMethod::WindowLogMessage,
+                        params,
+                    } => {}
+                    Message::Notification {
+                        jsonrpc: _,
+                        method: NotificationMethod::TelemetryEvent,
+                        params,
+                    } => {}
+                    Message::Request {
+                        jsonrpc: _,
+                        id,
+                        method: RequestMethod::WindowShowMessageRequest,
+                        params,
+                    } => {}
+                    Message::Notification {
+                        jsonrpc: _,
+                        method: NotificationMethod::Progress,
+                        params,
+                    } => {}
 
-                        self.editor.diagnostics.retain(|_, diags| !diags.is_empty());
-
-                        // Clear any diagnostics for documents with this server open.
-                        for doc in self.editor.documents_mut() {
-                            doc.clear_diagnostics_for_language_server(server_id);
-                        }
-
-                        helix_event::dispatch(helix_view::events::LanguageServerExited {
-                            editor: &mut self.editor,
-                            server_id,
-                        });
-
-                        // Remove the language server from the registry.
-                        self.editor.language_servers.remove_by_id(server_id);
+                    _ => {
+                        // TODO:
+                        // LSP spec states that only the above messages can be sent
+                        // by the server while not initialized; do nothing?
+                        //
+                        // If server sends request that it shouldn't, might also need
+                        // to respond so that the JSON-RPC protocol is adhered to.
                     }
                 }
+
+                return;
             }
-            Call::MethodCall(helix_lsp::jsonrpc::MethodCall {
-                method, params, id, ..
-            }) => {
-                let reply = match MethodCall::parse(&method, params) {
-                    Err(helix_lsp::Error::Unhandled) => {
-                        error!(
-                            "Language Server: Method {} not found in request {}",
-                            method, id
-                        );
-                        Err(helix_lsp::jsonrpc::Error {
-                            code: helix_lsp::jsonrpc::ErrorCode::MethodNotFound,
-                            message: format!("Method not found: {}", method),
-                            data: None,
-                        })
-                    }
-                    Err(err) => {
-                        log::error!(
-                            "Language Server: Received malformed method call {} in request {}: {}",
-                            method,
-                            id,
-                            err
-                        );
-                        Err(helix_lsp::jsonrpc::Error {
-                            code: helix_lsp::jsonrpc::ErrorCode::ParseError,
-                            message: format!("Malformed method call: {}", method),
-                            data: None,
-                        })
-                    }
-                    Ok(MethodCall::WorkDoneProgressCreate(params)) => {
-                        self.lsp_progress.create(server_id, params.token);
 
-                        let editor_view = self
-                            .compositor
-                            .find::<ui::EditorView>()
-                            .expect("expected at least one EditorView");
-                        let spinner = editor_view.spinners_mut().get_or_create(server_id);
-                        if spinner.is_stopped() {
-                            spinner.start();
-                        }
+            // QUESTION: Is this even useful? This could be tricky to check for
+            // as no more messages should come here to even check if this it
+            // has exited.
+            if stdx::hint::unlikely(language_server.has_exited()) {
+                let status = format!("Language server exited: {}", language_server.name());
+                application.editor.set_status(status);
 
-                        Ok(serde_json::Value::Null)
-                    }
-                    Ok(MethodCall::ApplyWorkspaceEdit(params)) => {
-                        let language_server = language_server!();
-                        if language_server.is_initialized() {
-                            let offset_encoding = language_server.offset_encoding();
-                            let res = self
-                                .editor
-                                .apply_workspace_edit(offset_encoding, &params.edit);
+                // LSPs may produce diagnostics for files that haven't been opened in helix,
+                // we need to clear those and remove the entries from the list if this leads to
+                // an empty diagnostic list for said files
+                for diags in application.editor.diagnostics.values_mut() {
+                    diags.retain(|(_, provider)| {
+                        provider.language_server_id() != Some(language_server_id)
+                    });
+                }
 
-                            Ok(json!(lsp::ApplyWorkspaceEditResponse {
-                                applied: res.is_ok(),
-                                failure_reason: res.as_ref().err().map(|err| err.kind.to_string()),
-                                failed_change: res
-                                    .as_ref()
-                                    .err()
-                                    .map(|err| err.failed_change_idx as u32),
-                            }))
-                        } else {
-                            Err(helix_lsp::jsonrpc::Error {
-                                code: helix_lsp::jsonrpc::ErrorCode::InvalidRequest,
-                                message: "Server must be initialized to request workspace edits"
-                                    .to_string(),
-                                data: None,
-                            })
-                        }
-                    }
-                    Ok(MethodCall::WorkspaceFolders) => {
-                        Ok(json!(&*language_server!().workspace_folders().await))
-                    }
-                    Ok(MethodCall::WorkspaceConfiguration(params)) => {
-                        let language_server = language_server!();
-                        let result: Vec<_> = params
-                            .items
-                            .iter()
-                            .map(|item| {
-                                let mut config = language_server.config()?;
-                                if let Some(section) = item.section.as_ref() {
-                                    // for some reason some lsps send an empty string (observed in 'vscode-eslint-language-server')
-                                    if !section.is_empty() {
-                                        for part in section.split('.') {
-                                            config = config.get(part)?;
-                                        }
-                                    }
-                                }
-                                Some(config)
-                            })
-                            .collect();
-                        Ok(json!(result))
-                    }
-                    Ok(MethodCall::RegisterCapability(params)) => {
-                        if let Some(client) = self.editor.language_servers.get_by_id(server_id) {
-                            for reg in params.registrations {
-                                match reg.method.as_str() {
-                                    lsp::notification::DidChangeWatchedFiles::METHOD => {
-                                        let Some(options) = reg.register_options else {
-                                            continue;
-                                        };
-                                        let ops: lsp::DidChangeWatchedFilesRegistrationOptions =
-                                            match serde_json::from_value(options) {
-                                                Ok(ops) => ops,
-                                                Err(err) => {
-                                                    log::warn!("Failed to deserialize DidChangeWatchedFilesRegistrationOptions: {err}");
-                                                    continue;
-                                                }
-                                            };
-                                        self.editor.language_servers.file_event_handler.register(
-                                            client.id(),
-                                            Arc::downgrade(client),
-                                            reg.id,
-                                            ops,
-                                        )
-                                    }
-                                    _ => {
-                                        // Language Servers based on the `vscode-languageserver-node` library often send
-                                        // client/registerCapability even though we do not enable dynamic registration
-                                        // for most capabilities. We should send a MethodNotFound JSONRPC error in this
-                                        // case but that rejects the registration promise in the server which causes an
-                                        // exit. So we work around this by ignoring the request and sending back an OK
-                                        // response.
-                                        log::warn!("Ignoring a client/registerCapability request because dynamic capability registration is not enabled. Please report this upstream to the language server");
-                                    }
-                                }
+                application
+                    .editor
+                    .diagnostics
+                    .retain(|_, diags| !diags.is_empty());
+
+                // Clear any diagnostics for documents with this server open.
+                for doc in application.editor.documents_mut() {
+                    doc.clear_diagnostics_for_language_server(language_server_id);
+                }
+
+                helix_event::dispatch(LanguageServerExited {
+                    id: language_server_id,
+                    editor: &mut application.editor,
+                });
+
+                // Remove the language server from the registry.
+                application
+                    .editor
+                    .language_servers
+                    .remove_by_id(language_server_id);
+
+                return;
+            }
+        }
+
+        match message {
+            Message::Notification {
+                jsonrpc: _,
+                method: NotificationMethod::Progress,
+                params: Some(Params::Progress(ProgressParams { token, value })),
+            } if let Some(editor_view) = application.compositor.find::<ui::EditorView>() => {
+                // TODO: Refactor this so that it's not horrendous.
+
+                let mut print = |title: Option<&String>,
+                                 message: Option<&String>,
+                                 percentage: Option<u32>| {
+                    if application.editor.config().lsp.display_progress_messages {
+                        let title = title
+                            .or_else(|| application.lsp_progress.title(language_server_id, &token));
+
+                        if title.is_some() || percentage.is_some() || message.is_some() {
+                            let mut status =
+                                format!("{}: ", language_server!(language_server_id).name());
+
+                            if let Some(percentage) = percentage {
+                                write!(status, "{percentage:>2}% ").unwrap();
                             }
-                        }
 
-                        Ok(serde_json::Value::Null)
-                    }
-                    Ok(MethodCall::UnregisterCapability(params)) => {
-                        for unreg in params.unregisterations {
-                            match unreg.method.as_str() {
-                                lsp::notification::DidChangeWatchedFiles::METHOD => {
-                                    self.editor
-                                        .language_servers
-                                        .file_event_handler
-                                        .unregister(server_id, unreg.id);
-                                }
-                                _ => {
-                                    log::warn!("Received unregistration request for unsupported method: {}", unreg.method);
-                                }
+                            if let Some(title) = title {
+                                status.push_str(title);
                             }
-                        }
-                        Ok(serde_json::Value::Null)
-                    }
-                    Ok(MethodCall::ShowDocument(params)) => {
-                        let language_server = language_server!();
-                        let offset_encoding = language_server.offset_encoding();
 
-                        let result = self.handle_show_document(params, offset_encoding);
-                        Ok(json!(result))
-                    }
-                    Ok(MethodCall::WorkspaceDiagnosticRefresh) => {
-                        let server_id = language_server!().id();
-                        handlers::diagnostics::request_all_document_diagnostics_for_language_server(
-                            &mut self.editor,
-                            server_id,
-                        );
+                            if title.is_some() && message.is_some() {
+                                status.push_str(" ⋅ ");
+                            }
 
-                        Ok(serde_json::Value::Null)
-                    }
-                    Ok(MethodCall::ShowMessageRequest(params)) => {
-                        if let Some(actions) = params.actions.filter(|a| !a.is_empty()) {
-                            let id = id.clone();
-                            let select = ui::Select::new(
-                                params.message,
-                                actions,
-                                (),
-                                move |editor, action, event| {
-                                    let reply = match event {
-                                        ui::PromptEvent::Update => return,
-                                        ui::PromptEvent::Validate => Some(action.clone()),
-                                        ui::PromptEvent::Abort => None,
-                                    };
-                                    if let Some(language_server) =
-                                        editor.language_server_by_id(server_id)
-                                    {
-                                        if let Err(err) =
-                                            language_server.reply(id.clone(), Ok(json!(reply)))
-                                        {
-                                            log::error!(
-                                                "Failed to send reply to server '{}' request {id}: {err}",
-                                                language_server.name()
-                                            );
-                                        }
-                                    }
-                                },
-                            );
-                            self.compositor
-                                .replace_or_push("lsp-show-message-request", select);
-                            // Avoid sending a reply. The `Select` callback above sends the reply.
-                            return;
-                        } else {
-                            self.handle_show_message(params.typ, params.message);
-                            Ok(serde_json::Value::Null)
+                            if let Some(message) = message {
+                                status.push_str(message);
+                            }
+
+                            application.editor.set_status(status);
                         }
                     }
                 };
 
-                let language_server = language_server!();
-                if let Err(err) = language_server.reply(id.clone(), reply) {
-                    log::error!(
+                if let Ok(begin) = sonic_rs::from_value::<WorkDoneProgressBegin>(&value) {
+                    print(Some(&begin.title), begin.message.as_ref(), begin.percentage);
+                    application
+                        .lsp_progress
+                        .begin(language_server_id, token.clone(), begin);
+                } else if let Ok(report) = sonic_rs::from_value::<WorkDoneProgressReport>(&value) {
+                    print(None, report.message.as_ref(), report.percentage);
+                    application
+                        .lsp_progress
+                        .update(language_server_id, token.clone(), report);
+                } else if let Ok(WorkDoneProgressEnd { message }) =
+                    sonic_rs::from_value::<WorkDoneProgressEnd>(&value)
+                {
+                    if message.is_some() {
+                        print(None, message.as_ref(), None);
+                    }
+
+                    application
+                        .lsp_progress
+                        .end_progress(language_server_id, &token);
+
+                    if !application.lsp_progress.is_progressing(language_server_id) {
+                        editor_view
+                            .spinners_mut()
+                            .get_or_create(language_server_id)
+                            .stop();
+
+                        handlers::diagnostics::request_all_document_diagnostics_for_language_server(
+                            &mut application.editor,
+                            language_server_id,
+                        );
+                    }
+
+                    application.editor.clear_status();
+
+                    // We want to render to clear any leftover spinners or messages.
+                } else {
+                    // TODO: If not work, do what?
+                }
+            }
+            Message::Notification {
+                jsonrpc: _,
+                method: NotificationMethod::Progress,
+                params: _,
+            } => {
+                // Do nothing.
+            }
+            Message::Notification {
+                jsonrpc: _,
+                method: NotificationMethod::TextDocumentPublishDiagnostics,
+                params: Some(Params::PublishDiagnostics(params)),
+            } => {
+                let uri = match Uri::try_from(params.uri) {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        std::hint::cold_path();
+                        error!("{err}");
+                        return;
+                    }
+                };
+
+                let language_server = language_server!(language_server_id);
+
+                if !language_server.is_initialized() {
+                    std::hint::cold_path();
+                    error!("Discarding publishDiagnostic notification sent by an uninitialized server: {}", language_server.name());
+                    return;
+                }
+
+                let provider = helix_core::diagnostic::DiagnosticProvider::Lsp {
+                    server_id: language_server_id,
+                    identifier: None,
+                };
+
+                application.editor.handle_lsp_diagnostics(
+                    &provider,
+                    uri,
+                    params.version,
+                    params.diagnostics,
+                );
+            }
+            Message::Notification {
+                jsonrpc: _,
+                method: NotificationMethod::WindowShowMessage,
+                params: Some(Params::ShowMessage(params)),
+            } => {
+                application.handle_show_message(params.kind, params.message);
+            }
+            Message::Notification {
+                jsonrpc: _,
+                method: NotificationMethod::WindowLogMessage,
+                params,
+            } => {
+                info!("window/logMessage: {params:?}");
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WindowWorkDoneProgressCreate,
+                params: Some(Params::WorkDoneProgressCreate(params)),
+            } => {
+                application
+                    .lsp_progress
+                    .create(language_server_id, params.token);
+
+                let editor_view = application
+                    .compositor
+                    .find::<ui::EditorView>()
+                    .expect("expected at least one EditorView");
+
+                let spinner = editor_view.spinners_mut().get_or_create(language_server_id);
+
+                if spinner.is_stopped() {
+                    spinner.start();
+                }
+
+                let language_server = language_server!(language_server_id);
+
+                let response = Response::null(id.clone());
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
                         "Failed to send reply to server '{}' request {id}: {err}",
                         language_server.name()
                     );
                 }
             }
-            Call::Invalid { id } => log::error!("LSP invalid method call id={:?}", id),
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WorkspaceApplyEdit,
+                params: Some(Params::ApplyWorkspaceEdit(params)),
+            } => {
+                // TODO: Need to see if this is still needed after all the changes.
+                // The savepoints of a previewed completion would later undo the edit
+                // without telling the server.
+                if let Some(editor_view) = application.compositor.find::<ui::EditorView>() {
+                    editor_view.clear_completion(&mut application.editor);
+                }
+
+                let language_server = language_server!(language_server_id);
+                let offset_encoding = language_server.offset_encoding();
+
+                let edit = application
+                    .editor
+                    .apply_workspace_edit(offset_encoding, &params.edit);
+
+                let result = ApplyWorkspaceEditResult {
+                    applied: edit.is_ok(),
+                    failure_reason: edit.as_ref().err().map(|err| err.kind.to_string()),
+                    failed_change: edit.as_ref().err().map(|err| err.failed_change_idx as u32),
+                };
+
+                let response = Response::result::<ApplyWorkspaceEditResult>(id.clone(), result);
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WorkspaceWorkspaceFolders,
+                params: None,
+            } => {
+                let language_server = language_server!(language_server_id);
+
+                let result = language_server.workspace_folders();
+                let response = Response::result(id.clone(), WorkspaceFoldersResult(Some(result)));
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send response to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WorkspaceConfiguration,
+                params: Some(Params::Configuration(params)),
+            } => {
+                let language_server = language_server!(language_server_id);
+
+                let result: Vec<_> = params
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let mut config = language_server.config()?;
+
+                        if let Some(section) = item.section.as_ref() {
+                            // TRICKY:
+                            // For some reason some LSPs send an empty string.
+                            //
+                            // See: `vscode-eslint-language-server`.
+                            if !section.is_empty() {
+                                for part in section.split('.') {
+                                    config = config.get(part)?;
+                                }
+                            }
+                        }
+                        Some(config)
+                    })
+                    .map(|v| v.map_or_else(sonic_rs::Value::new, Clone::clone))
+                    .collect();
+
+                let response = Response::result(id.clone(), WorkspaceConfigurationResult(result));
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::ClientRegisterCapability,
+                params: Some(Params::Registration(params)),
+            } => {
+                if let Some(language_server) = application
+                    .editor
+                    .language_servers
+                    .get_by_id(language_server_id)
+                {
+                    for registration in params.registrations {
+                        match registration.method.as_str() {
+                            method if method == <DidChangeWatchedFilesNotification as lsp::types::notification::Notification>::METHOD.as_str() => {
+                                let Some(options) = registration.register_options else {
+                                    continue;
+                                };
+
+                                match sonic_rs::from_value(&options) {
+                                    Ok(options) => application
+                                        .editor
+                                        .language_servers
+                                        .file_event_handler
+                                        .register(
+                                            language_server.id(),
+                                            Arc::downgrade(&language_server),
+                                            registration.id,
+                                            options,
+                                        ),
+                                    Err(err) => {
+                                        std::hint::cold_path();
+                                        warn!("Failed to deserialize DidChangeWatchedFilesRegistrationOptions: {err}");
+                                    }
+                                }
+                            }
+                            _ => {
+                                std::hint::cold_path();
+                                // TODO: Make sure this us handled.
+                                // Language Servers based on the `vscode-languageserver-node` library often send
+                                // `client/registerCapability` even though we do not enable dynamic registration
+                                // for most capabilities. We should send a `MethodNotFound` JSON-RPC error in this
+                                // case but that rejects the registration promise in the server which causes an
+                                // exit. So we work around this by ignoring the request and sending back an OK
+                                // response.
+                                warn!("Ignoring a `client/registerCapability` request because dynamic capability registration is not enabled. Please report this upstream to the language server");
+                            }
+                        }
+                    }
+                }
+
+                let language_server = language_server!(language_server_id);
+
+                if let Err(err) = language_server.respond(Response::null(id.clone())) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send response to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::ClientUnregisterCapability,
+                params: Some(Params::Unregistration(params)),
+            } => {
+                for unregistration in params.unregisterations {
+                    match unregistration.method.as_str() {
+                        method if method == <DidChangeWatchedFilesNotification as lsp::types::notification::Notification>::METHOD.as_str() => {
+                            application.editor
+                                .language_servers
+                                .file_event_handler
+                                .unregister(language_server_id, unregistration.id);
+                        }
+                        _ => {
+                            std::hint::cold_path();
+                            warn!(
+                                "Received unregistration request for unsupported method: {}",
+                                unregistration.method
+                            );
+                        }
+                    }
+                }
+
+                let language_server = language_server!(language_server_id);
+
+                let response = Response::null(id.clone());
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WindowShowDocument,
+                params: Some(Params::ShowDocument(params)),
+            } => {
+                let language_server = language_server!(language_server_id);
+                let offset_encoding = language_server.offset_encoding();
+
+                let result = application.handle_show_document(params, offset_encoding);
+                let response = Response::result(id.clone(), result);
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WorkspaceDiagnosticRefresh,
+                params: None,
+            } => {
+                handlers::diagnostics::request_all_document_diagnostics_for_language_server(
+                    &mut application.editor,
+                    language_server_id,
+                );
+
+                let language_server = language_server!(language_server_id);
+
+                let response = Response::null(id.clone());
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method: RequestMethod::WindowShowMessageRequest,
+                params: Some(Params::ShowMessageRequest(params)),
+            } => {
+                if let Some(actions) = params.actions.filter(|a| !a.is_empty()) {
+                    let select = ui::Select::new(
+                        params.message,
+                        actions,
+                        (),
+                        move |editor, action, event| {
+                            let result = match event {
+                                ui::PromptEvent::Update => return,
+                                ui::PromptEvent::Validate => Some(action.clone()),
+                                ui::PromptEvent::Abort => None,
+                            };
+
+                            if let Some(language_server) =
+                                editor.language_server_by_id(language_server_id)
+                            {
+                                let response = Response::result(id.clone(), result);
+
+                                if let Err(err) = language_server.respond(response) {
+                                    std::hint::cold_path();
+                                    error!(
+                                        "Failed to send reply to server '{}' request {id}: {err}",
+                                        language_server.name()
+                                    );
+                                }
+                            }
+                        },
+                    );
+
+                    application
+                        .compositor
+                        .replace_or_push("lsp-show-message-request", select);
+
+                    // TODO: Examine the old logic for this.
+                    // WARN: Avoid sending a reply.
+                    //
+                    // The `Select` callback above sends the reply.
+                    // return;
+                } else {
+                    application.handle_show_message(params.kind, params.message);
+
+                    let language_server = language_server!(language_server_id);
+
+                    let response = Response::null(id.clone());
+
+                    if let Err(err) = language_server.respond(response) {
+                        std::hint::cold_path();
+                        error!(
+                            "Failed to send response to server '{}' request {id}: {err}",
+                            language_server.name()
+                        );
+                    }
+                }
+            }
+            Message::Response {
+                jsonrpc: _,
+                id,
+                method,
+                result,
+            } => {}
+
+            Message::Response {
+                jsonrpc: _,
+                id: _,
+                method: RequestMethod::Shutdown,
+                result,
+            } => {
+                std::hint::cold_path();
+
+                let language_server = language_server!(language_server_id);
+                language_server.notify(Notification::new::<ExitNotification>());
+                // TODO: set connection to exited.
+
+                let status = format!("Language server exited: {}", language_server.name());
+                application.editor.set_status(status);
+
+                // LSPs may produce diagnostics for files that haven't been opened in helix,
+                // we need to clear those and remove the entries from the list if this leads to
+                // an empty diagnostic list for said files
+                for diagnostics in application.editor.diagnostics.values_mut() {
+                    diagnostics.retain(|(_, provider)| {
+                        provider.language_server_id() != Some(language_server_id)
+                    });
+                }
+
+                application
+                    .editor
+                    .diagnostics
+                    .retain(|_, diags| !diags.is_empty());
+
+                // Clear any diagnostics for documents with this server open.
+                for doc in application.editor.documents_mut() {
+                    doc.clear_diagnostics_for_language_server(language_server_id);
+                }
+
+                // TODO:
+                // - Clean up editor state (diagnostics, symbols, etc.).
+
+                // TODO: Much of the code run in the event could be moved here.
+                helix_event::dispatch(LanguageServerExited {
+                    id: language_server_id,
+                    editor: &mut application.editor,
+                });
+
+                // Remove the language server from the registry.
+                application
+                    .editor
+                    .language_servers
+                    .remove_by_id(language_server_id);
+            }
+
+            // -------------------------Unhandled-------------------------------
+            Message::Request {
+                jsonrpc: _,
+                id,
+                method,
+                params: _,
+            } => {
+                std::hint::cold_path();
+
+                let language_server = language_server!(language_server_id);
+
+                let response = Response::error(
+                    id.clone(),
+                    jsonrpc::Error {
+                        code: ErrorCode::MethodNotFound,
+                        message: format!("Method not found: {method}"),
+                        data: None,
+                    },
+                );
+
+                if let Err(err) = language_server.respond(response) {
+                    std::hint::cold_path();
+                    error!(
+                        "Failed to send reply to server '{}' request {id}: {err}",
+                        language_server.name()
+                    );
+                }
+            }
+            Message::Notification {
+                jsonrpc: _,
+                method: _,
+                params: _,
+            } => {
+                std::hint::cold_path();
+                // Unhandled notification.
+            }
         }
     }
 
-    fn handle_show_message(&mut self, message_type: lsp::MessageType, message: String) {
-        if self.config.load().editor.lsp.display_messages {
+    fn handle_show_message(&mut self, message_type: MessageType, message: String) {
+        let application = self;
+        if application.config.load().editor.lsp.display_messages {
             match message_type {
-                lsp::MessageType::ERROR => self.editor.set_error(message),
-                lsp::MessageType::WARNING => self.editor.set_warning(message),
-                _ => self.editor.set_status(message),
+                MessageType::Error => application.editor.set_error(message),
+                MessageType::Warning => application.editor.set_warning(message),
+                _ => application.editor.set_status(message),
             }
         }
     }
 
     fn handle_show_document(
         &mut self,
-        params: lsp::ShowDocumentParams,
-        offset_encoding: helix_lsp::OffsetEncoding,
-    ) -> lsp::ShowDocumentResult {
-        if let lsp::ShowDocumentParams {
+        params: ShowDocumentParams,
+        offset_encoding: lsp::OffsetEncoding,
+    ) -> ShowDocumentResult {
+        if let ShowDocumentParams {
             external: Some(true),
             uri,
             ..
         } = params
         {
             self.jobs.callback(crate::open_external_url_callback(uri));
-            return lsp::ShowDocumentResult { success: true };
-        };
+            return ShowDocumentResult { success: true };
+        }
 
-        let lsp::ShowDocumentParams {
+        let ShowDocumentParams {
             uri,
             selection,
             take_focus,
             ..
         } = params;
 
-        let uri = match helix_core::Uri::try_from(uri) {
+        let uri = match Uri::try_from(uri) {
             Ok(uri) => uri,
             Err(err) => {
-                log::error!("{err}");
-                return lsp::ShowDocumentResult { success: false };
+                error!("{err}");
+                return ShowDocumentResult { success: false };
             }
         };
+
         // If `Uri` gets another variant other than `Path` this may not be valid.
         let path = uri.as_path().expect("URIs are valid paths");
 
@@ -1246,8 +1580,8 @@ impl Application {
         let doc_id = match self.editor.open(path, action) {
             Ok(id) => id,
             Err(err) => {
-                log::error!("failed to open path: {:?}: {:?}", uri, err);
-                return lsp::ShowDocumentResult { success: false };
+                error!("failed to open path: {uri:?}: {err:?}");
+                return ShowDocumentResult { success: false };
             }
         };
 
@@ -1264,10 +1598,11 @@ impl Application {
                     align_view(doc, view, Align::Center);
                 }
             } else {
-                log::warn!("lsp position out of bounds - {:?}", range);
-            };
-        };
-        lsp::ShowDocumentResult { success: true }
+                warn!("lsp position out of bounds - {:?}", range);
+            }
+        }
+
+        ShowDocumentResult { success: true }
     }
 
     fn restore_term(&mut self) -> std::io::Result<()> {
@@ -1340,32 +1675,34 @@ impl Application {
     }
 
     pub async fn close(&mut self) -> Vec<anyhow::Error> {
-        // [NOTE] we intentionally do not return early for errors because we
-        //        want to try to run as much cleanup as we can, regardless of
-        //        errors along the way
+        let application = self;
+        // NOTE:
+        // We intentionally do not return early for errors because we
+        // want to try to run as much cleanup as we can, regardless of
+        // errors along the way.
         let mut errs = Vec::new();
 
-        if let Err(err) = self
+        if let Err(err) = application
             .jobs
-            .finish(&mut self.editor, Some(&mut self.compositor))
+            .finish(&mut application.editor, Some(&mut application.compositor))
             .await
         {
-            log::error!("Error executing job: {}", err);
+            error!("Error executing job: {}", err);
             errs.push(err);
         };
 
-        if let Err(err) = self.editor.flush_writes().await {
-            log::error!("Error writing: {}", err);
+        if let Err(err) = application.editor.flush_writes().await {
+            error!("Error writing: {}", err);
             errs.push(err);
         }
 
-        self.editor.close_language_servers(None).await;
+        application.editor.close_language_servers(None).await;
 
         errs
     }
 }
 
-impl ui::menu::Item for lsp::MessageActionItem {
+impl ui::menu::Item for MessageActionItem {
     type Data = ();
     fn format(&self, _data: &Self::Data) -> tui::widgets::Row<'_> {
         self.title.as_str().into()

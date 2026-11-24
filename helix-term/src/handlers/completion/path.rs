@@ -8,9 +8,11 @@ use std::{
 
 use helix_core::{self as core, completion::CompletionProvider, Selection};
 use helix_event::TaskHandle;
-use helix_stdx::path::{self, canonicalize, fold_home_dir, get_path_suffix};
-use helix_stdx::Url;
 use helix_view::{document::SavePoint, handlers::completion::ResponseContext, Document};
+use stdx::{
+    path::{self, canonicalize, fold_home_dir, get_path_suffix},
+    Url,
+};
 
 use crate::handlers::completion::{
     item::CompletionResponse, local_completion_transaction, CompletionItem, CompletionItems,

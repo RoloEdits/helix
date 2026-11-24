@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet};
-
-use crate::lsp;
+use types::{FileOperationPatternKind, FileOperationRegistrationOptions, ServerCapabilities};
 
 #[derive(Default, Debug)]
 pub(crate) struct FileOperationFilter {
@@ -11,7 +10,7 @@ pub(crate) struct FileOperationFilter {
 }
 
 impl FileOperationFilter {
-    fn new(capability: Option<&lsp::FileOperationRegistrationOptions>) -> FileOperationFilter {
+    fn new(capability: Option<&FileOperationRegistrationOptions>) -> FileOperationFilter {
         let Some(cap) = capability else {
             return FileOperationFilter::default();
         };
@@ -42,12 +41,13 @@ impl FileOperationFilter {
                 }
             };
             match filter.pattern.matches {
-                Some(lsp::FileOperationPatternKind::File) => {
+                Some(FileOperationPatternKind::File) => {
                     file_globs.add(glob);
                 }
-                Some(lsp::FileOperationPatternKind::Folder) => {
+                Some(FileOperationPatternKind::Folder) => {
                     dir_globs.add(glob);
                 }
+                Some(FileOperationPatternKind::Custom(_)) => todo!(),
                 None => {
                     file_globs.add(glob.clone());
                     dir_globs.add(glob);
@@ -88,7 +88,7 @@ pub(crate) struct FileOperationsInterest {
 }
 
 impl FileOperationsInterest {
-    pub fn new(capabilities: &lsp::ServerCapabilities) -> FileOperationsInterest {
+    pub fn new(capabilities: &ServerCapabilities) -> FileOperationsInterest {
         let capabilities = capabilities
             .workspace
             .as_ref()

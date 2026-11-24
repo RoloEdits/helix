@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use helix_lsp::lsp;
+use lsp::LanguageServer;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, Instant};
 
@@ -49,8 +49,8 @@ impl ResolveHandler {
             .documentation
             .as_ref()
             .is_some_and(|docs| match docs {
-                lsp::Documentation::String(text) => !text.is_empty(),
-                lsp::Documentation::MarkupContent(markup) => !markup.value.is_empty(),
+                lsp::types::Documentation::String(text) => !text.is_empty(),
+                lsp::types::Documentation::MarkupContent(markup) => !markup.value.is_empty(),
             })
             && item
                 .item
@@ -62,27 +62,37 @@ impl ResolveHandler {
                 .additional_text_edits
                 .as_ref()
                 .is_some_and(|edits| !edits.is_empty());
+
         if is_resolved {
             item.resolved = true;
             return;
         }
+
         if self.last_request.as_deref().is_some_and(|it| it == item) {
             return;
         }
-        let Some(ls) = editor.language_servers.get_by_id(item.provider).cloned() else {
+
+        let Some(language_server) = editor.language_servers.get_by_id(item.provider) else {
             item.resolved = true;
             return;
         };
+
         if matches!(
-            ls.capabilities().completion_provider,
-            Some(lsp::CompletionOptions {
+            language_server.capabilities().completion_provider,
+            Some(lsp::types::CompletionOptions {
                 resolve_provider: Some(true),
                 ..
             })
         ) {
             let item = Arc::new(item.clone());
             self.last_request = Some(item.clone());
-            send_blocking(&self.resolver, ResolveRequest { item, ls })
+            send_blocking(
+                &self.resolver,
+                ResolveRequest {
+                    item,
+                    language_server,
+                },
+            )
         } else {
             item.resolved = true;
         }
@@ -91,7 +101,7 @@ impl ResolveHandler {
 
 struct ResolveRequest {
     item: Arc<LspCompletionItem>,
-    ls: Arc<helix_lsp::Client>,
+    language_server: Arc<LanguageServer>,
 }
 
 #[derive(Default)]
@@ -140,10 +150,15 @@ impl AsyncHook for ResolveTimeout {
 
 impl ResolveRequest {
     async fn execute(self, cancel: TaskHandle) {
-        let future = self.ls.resolve_completion_item(&self.item.item);
+        let future = self
+            .language_server
+            // TODO: Check why this didn't need to be cloned before.
+            .resolve_completion_item(self.item.item.clone());
+
         let Some(resolved_item) = helix_event::cancelable_future(future, cancel).await else {
             return;
         };
+
         job::dispatch(move |_, compositor| {
             if let Some(completion) = &mut compositor
                 .find::<crate::ui::EditorView>()

@@ -3,7 +3,6 @@ use std::{collections::HashSet, time::Duration};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use helix_core::{syntax::config::LanguageServerFeature, text_annotations::InlineAnnotation};
 use helix_event::{cancelable_future, register_hook};
-use helix_lsp::lsp;
 use helix_view::{
     document::DocumentColorSwatches,
     events::{DocumentDidChange, DocumentDidOpen, LanguageServerExited, LanguageServerInitialized},
@@ -59,6 +58,7 @@ fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
         .map(|language_server| {
             let text = doc.text().clone();
             let offset_encoding = language_server.offset_encoding();
+
             let future = language_server
                 .text_document_document_color(doc.identifier(), None)
                 .unwrap();
@@ -68,7 +68,7 @@ fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
                     .await?
                     .into_iter()
                     .filter_map(|color_info| {
-                        let pos = helix_lsp::util::lsp_pos_to_pos(
+                        let pos = lsp::util::lsp_pos_to_pos(
                             &text,
                             color_info.range.start,
                             offset_encoding,
@@ -103,7 +103,7 @@ fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
 fn attach_document_colors(
     editor: &mut Editor,
     doc_id: DocumentId,
-    mut doc_colors: Vec<(usize, lsp::Color)>,
+    mut doc_colors: Vec<(usize, lsp::types::Color)>,
 ) {
     if !editor.config().lsp.display_color_swatches {
         return;
@@ -196,7 +196,7 @@ pub(super) fn register_hooks(handlers: &Handlers) {
     register_hook!(move |event: &mut LanguageServerExited<'_>| {
         // Clear and re-request all color swatches when a server exits.
         for doc in event.editor.documents_mut() {
-            if doc.supports_language_server(event.server_id) {
+            if doc.supports_language_server(event.id) {
                 doc.color_swatches.take();
             }
         }

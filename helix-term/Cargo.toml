@@ -41,11 +41,11 @@ name = "hx"
 path = "src/main.rs"
 
 [dependencies]
-helix-stdx = { path = "../helix-stdx" }
+stdx = { package = "helix-stdx", path = "../helix-stdx" }
 helix-core = { path = "../helix-core" }
 helix-event = { path = "../helix-event" }
 helix-view = { path = "../helix-view" }
-helix-lsp = { path = "../helix-lsp" }
+lsp = { package = "helix-lsp", path = "../helix-lsp" }
 helix-dap = { path = "../helix-dap" }
 helix-vcs = { path = "../helix-vcs" }
 helix-loader = { path = "../helix-loader" }
@@ -84,6 +84,7 @@ same-file = "1.0.1"
 toml.workspace = true
 
 serde_json = "1.0"
+sonic-rs.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 
 dashmap = "6.2"

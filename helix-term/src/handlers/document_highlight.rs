@@ -1,6 +1,5 @@
 use helix_core::syntax::config::LanguageServerFeature;
 use helix_event::{cancelable_future, register_hook};
-use helix_lsp::{lsp, util::lsp_range_to_range, OffsetEncoding};
 use helix_view::{
     events::{
         ConfigDidChange, DocumentDidChange, DocumentDidOpen, LanguageServerExited,
@@ -9,6 +8,7 @@ use helix_view::{
     handlers::Handlers,
     DocumentId, Editor, ViewId,
 };
+use lsp::{util::lsp_range_to_range, OffsetEncoding};
 
 use crate::job;
 
@@ -67,7 +67,7 @@ fn request_document_highlights(editor: &mut Editor, doc_id: DocumentId, view_id:
 fn document_highlight_ranges(
     text: &helix_core::Rope,
     offset_encoding: OffsetEncoding,
-    highlights: Vec<lsp::DocumentHighlight>,
+    highlights: Vec<lsp::types::DocumentHighlight>,
 ) -> Vec<std::ops::Range<usize>> {
     let slice = text.slice(..);
     let mut ranges: Vec<_> = highlights
@@ -176,7 +176,7 @@ pub(super) fn register_hooks(_handlers: &Handlers) {
 
     register_hook!(move |event: &mut LanguageServerExited<'_>| {
         for doc in event.editor.documents_mut() {
-            if doc.supports_language_server(event.server_id) {
+            if doc.supports_language_server(event.id) {
                 doc.clear_all_document_highlights();
             }
         }

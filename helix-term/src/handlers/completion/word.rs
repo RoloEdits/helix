@@ -2,10 +2,10 @@ use std::{borrow::Cow, sync::Arc};
 
 use helix_core::{self as core, chars::char_is_word, completion::CompletionProvider, movement};
 use helix_event::TaskHandle;
-use helix_stdx::rope::RopeSliceExt as _;
 use helix_view::{
     document::SavePoint, handlers::completion::ResponseContext, Document, Editor, ViewId,
 };
+use stdx::rope::RopeSliceExt as _;
 
 use super::{
     local_completion_transaction, request::TriggerKind, CompletionItem, CompletionItems,

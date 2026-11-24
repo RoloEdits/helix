@@ -270,7 +270,7 @@ fn expand_variable(editor: &Editor, variable: Variable) -> Result<Cow<'static, s
         Variable::FilePathAbsolute => {
             let path = match doc.path() {
                 Some(path) => path.to_owned(),
-                None => helix_stdx::env::current_working_dir(),
+                None => stdx::env::current_working_dir(),
             }
             .to_string_lossy()
             .to_string();
@@ -278,7 +278,7 @@ fn expand_variable(editor: &Editor, variable: Variable) -> Result<Cow<'static, s
         }
         Variable::LineEnding => Ok(Cow::Borrowed(doc.line_ending.as_str())),
         Variable::CurrentWorkingDirectory => Ok(std::borrow::Cow::Owned(
-            helix_stdx::env::current_working_dir()
+            stdx::env::current_working_dir()
                 .to_string_lossy()
                 .to_string(),
         )),

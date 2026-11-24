@@ -2,7 +2,6 @@ use std::{collections::HashSet, time::Duration};
 
 use futures_util::stream::FuturesUnordered;
 use helix_event::{cancelable_future, register_hook, send_blocking, AsyncHook};
-use helix_lsp::lsp::{CodeAction, CodeActionOrCommand, CodeActionTriggerKind};
 use helix_view::{
     events::{
         ConfigDidChange, DiagnosticsDidChange, DocumentDidChange, DocumentDidOpen,
@@ -11,6 +10,7 @@ use helix_view::{
     handlers::{lsp::CodeActionHintEvent, Handlers},
     DocumentId, Editor, ViewId,
 };
+use lsp::types::{CodeAction, CodeActionResponse, CodeActionTriggerKind};
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
 
@@ -56,7 +56,7 @@ fn request_code_action_hint(editor: &mut Editor, doc_id: DocumentId, view_id: Vi
 
     let selection_range = doc.selection(view_id).primary();
     let mut futures: FuturesUnordered<_> =
-        code_actions_for_range(doc, selection_range, None, CodeActionTriggerKind::AUTOMATIC)
+        code_actions_for_range(doc, selection_range, None, CodeActionTriggerKind::Automatic)
             .into_iter()
             .map(|(request, _)| async move {
                 let Some(mut actions) = request.await? else {
@@ -67,8 +67,8 @@ fn request_code_action_hint(editor: &mut Editor, doc_id: DocumentId, view_id: Vi
                 actions.retain(|action| {
                     matches!(
                         action,
-                        CodeActionOrCommand::Command(_)
-                            | CodeActionOrCommand::CodeAction(CodeAction { disabled: None, .. })
+                        CodeActionResponse::Command(_)
+                            | CodeActionResponse::CodeAction(CodeAction { disabled: None, .. })
                     )
                 });
 
@@ -109,7 +109,7 @@ fn apply_code_action_hint(
     editor: &mut Editor,
     doc_id: DocumentId,
     view_id: ViewId,
-    code_actions: Vec<CodeActionOrCommand>,
+    code_actions: Vec<CodeActionResponse>,
 ) {
     let Some(doc) = editor.document_mut(doc_id) else {
         return;
@@ -226,7 +226,7 @@ pub(super) fn register_hooks(handlers: &Handlers) {
 
     register_hook!(move |event: &mut LanguageServerExited<'_>| {
         for doc in event.editor.documents_mut() {
-            if doc.supports_language_server(event.server_id) {
+            if doc.supports_language_server(event.id) {
                 doc.clear_all_code_action_hints();
             }
         }

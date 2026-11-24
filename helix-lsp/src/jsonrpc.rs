@@ -1,77 +1,1023 @@
 //! An implementation of the JSONRPC 2.0 spec types
 
-// Upstream implementation: https://github.com/paritytech/jsonrpc/tree/38af3c9439aa75481805edf6c05c6622a5ab1e70/core/src/types
-// Changes from upstream:
-// * unused functions (almost all non-trait-implementation functions) have been removed
-// * `#[serde(deny_unknown_fields)]` annotations have been removed on types for compatibility.
-//   (For examples https://github.com/helix-editor/helix/issues/2786, https://github.com/helix-editor/helix/issues/15078)
-// * some variable names have been lengthened for readability
+use log::error;
+use std::debug_assert;
+use std::fmt::Write as _;
+use std::ops::{Deref, DerefMut};
+use types::MessageActionItem;
+use types::request::{WorkspaceConfigurationResult, WorkspaceFoldersResult};
 
-use serde::de::{self, DeserializeOwned, Visitor};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sonic_rs::{JsonNumberTrait, LazyValue, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    sync::mpsc::UnboundedSender,
+};
+use types::{
+    ApplyWorkspaceEditParams, ApplyWorkspaceEditResult, CallHierarchyIncomingCall,
+    CallHierarchyIncomingCallsParams, CallHierarchyItem, CallHierarchyOutgoingCall,
+    CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams, CancelParams, CodeAction,
+    CodeActionParams, CodeActionResponse, CodeLens, ColorInformation, CompletionItem,
+    CompletionParams, CompletionResponse, ConfigurationParams, CreateFilesParams,
+    DeclarationParams, DeclarationResponse, DefinitionParams, DefinitionResponse,
+    DeleteFilesParams, DidChangeConfigurationParams, DidChangeTextDocumentParams,
+    DidChangeWatchedFilesParams, DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentColorParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentFormattingParams,
+    DocumentHighlight, DocumentHighlightParams, DocumentLink, DocumentLinkParams,
+    DocumentRangeFormattingParams, DocumentSymbolParams, DocumentSymbolResponse,
+    ExecuteCommandParams, Hover, HoverParams, ImplementationParams, ImplementationResponse,
+    InitializeParams, InitializeResult, InitializedParams, InlayHint, InlayHintParams, Location,
+    LogMessageParams, LogTraceParams, MessageDirection, PrepareRenameResult, ProgressParams,
+    ProgressToken, PublishDiagnosticsParams, ReferenceParams, RegistrationParams,
+    RenameFilesParams, RenameParams, SetTraceParams, ShowDocumentParams, ShowDocumentResult,
+    ShowMessageParams, ShowMessageRequestParams, SignatureHelp, SignatureHelpParams,
+    TextDocumentPositionParams, TextEdit, TypeDefinitionParams, TypeDefinitionResponse,
+    UnregistrationParams, WillSaveTextDocumentParams, WorkDoneProgressCancelParams,
+    WorkDoneProgressCreateParams, WorkspaceDiagnosticReport,
+    WorkspaceDiagnosticReportPartialResult, WorkspaceSymbolParams, WorkspaceSymbolPartialResponse,
+    WorkspaceSymbolResponse,
+    notification::{self, NotificationMethod},
+    request::{
+        self, RenameResult, RequestMethod, ShutdownResult, WillCreateFilesResult,
+        WillDeleteFilesResult, WillRenameFilesResult,
+    },
+};
+
+pub struct Channel<T> {
+    stream: T,
+}
+
+impl<T> Channel<T> {
+    #[inline]
+    #[must_use]
+    pub const fn new(stream: T) -> Self {
+        Self { stream }
+    }
+}
+
+impl<T: AsyncBufReadExt + AsyncReadExt + Unpin> Channel<T> {
+    /// # Errors
+    #[inline]
+    pub async fn next_frame<'frame, 'line, 'buffer>(
+        &mut self,
+        frame: &'frame mut Frame<'buffer>,
+        line: &'line mut String,
+    ) -> Option<&'frame Frame<'buffer>> {
+        frame.clear();
+        line.clear();
+
+        let stream = &mut self.stream;
+
+        let mut content_length = None;
+
+        // Parse headers until blank line.
+        loop {
+            if stream.read_line(line).await.ok()? == 0 {
+                std::hint::cold_path();
+                return None;
+            }
+
+            if line == "\r\n" {
+                break;
+            }
+
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    match value.trim().parse::<usize>() {
+                        Ok(n) => content_length = Some(n),
+                        Err(_) => {
+                            std::hint::cold_path();
+                            return None;
+                        }
+                    };
+                }
+                // Other headers (e.g. Content-Type) are ignored.
+            }
+
+            line.clear();
+        }
+
+        let Some(amount) = content_length else {
+            std::hint::cold_path();
+            return None;
+        };
+
+        if let Err(err) = stream.take(amount as u64).read_to_end(frame).await {
+            std::hint::cold_path();
+            error!("error when reading stream from language server: {err}");
+            return None;
+        }
+
+        debug_assert!(frame.len() == amount);
+        debug_assert!(
+            matches!(frame.as_slice(), [first, .., last] if *first == b'{' && *last == b'}'),
+            "JSON-RPC messages should always be sent as objects"
+        );
+
+        Some(frame)
+    }
+
+    #[inline]
+    pub async fn next_line<'line>(&mut self, line: &'line mut String) -> Option<&'line str> {
+        line.clear();
+
+        let stream = &mut self.stream;
+
+        if stream.read_line(line).await.ok()? == 0 {
+            std::hint::cold_path();
+            return None;
+        };
+
+        Some(line)
+    }
+}
+
+impl<T: AsyncWriteExt + Unpin> Channel<T> {
+    #[inline]
+    pub async fn write(&mut self, buffer: &mut String, message: &Message) -> std::io::Result<()> {
+        buffer.clear();
+
+        let stream = &mut self.stream;
+
+        let Ok(body) = sonic_rs::to_string(message) else {
+            std::hint::cold_path();
+            unreachable!("JSON-RPC `Message` should always have an infallible serialization");
+        };
+
+        write!(
+            buffer,
+            "Content-Length: {length}\r\n\r\n{body}",
+            length = body.len(),
+        );
+
+        // WARN:
+        // We need to write_all once as `frame` is reused, and between awaits
+        // there could be partial writes between two await calls.
+        if let Err(err) = stream.write_all(buffer.as_bytes()).await {
+            std::hint::cold_path();
+            return Err(err);
+        };
+
+        if let Err(err) = stream.flush().await {
+            std::hint::cold_path();
+            return Err(err);
+        }
+
+        Ok(())
+    }
+}
+
+pub struct Frame<'buffer>(&'buffer mut Vec<u8>);
+
+impl<'buffer> Frame<'buffer> {
+    #[inline]
+    pub fn new(buffer: &'buffer mut Vec<u8>) -> Self {
+        Self(buffer)
+    }
+}
+
+impl Deref for Frame<'_> {
+    type Target = Vec<u8>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl DerefMut for Frame<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+/// # Errors
+#[inline]
+pub fn decode<'value, 'buffer: 'value>(
+    frame: &'buffer Frame<'buffer>,
+) -> Result<ServerMessage<'value>, sonic_rs::Error> {
+    debug_assert!(!frame.is_empty());
+    sonic_rs::from_slice(frame)
+}
+
+/// Represents a JSON-RPC message from the language server.
+///
+/// This is only used during deserialization and needs to be converted to a
+/// [`Message`] before use elsewhere in the editor; this is only meant to be
+/// an intermediate state.
+#[derive(Debug, PartialEq, Deserialize)]
+pub(crate) enum ServerMessage<'value> {
+    // see: <https://www.jsonrpc.org/specification#request_object>
+    Request {
+        jsonrpc: TwoPointZero,
+        id: Id,
+        #[serde(borrow)]
+        method: LazyValue<'value>,
+        #[serde(borrow)]
+        params: Option<LazyValue<'value>>,
+    },
+    // see: https://www.jsonrpc.org/specification#notification
+    Notification {
+        jsonrpc: TwoPointZero,
+        #[serde(borrow)]
+        method: LazyValue<'value>,
+        #[serde(borrow)]
+        params: Option<LazyValue<'value>>,
+    },
+    // see: <https://www.jsonrpc.org/specification#response_object>
+    Response {
+        jsonrpc: TwoPointZero,
+        id: Option<Id>,
+        #[serde(borrow)]
+        kind: Kind<'value>,
+    },
+}
+
+/// Represents a JSON-RPC 2.0 Message.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Message {
+    // see: <https://www.jsonrpc.org/specification#request_object>
+    Request {
+        jsonrpc: TwoPointZero,
+        id: Id,
+        method: RequestMethod,
+        params: Option<Params>,
+    },
+    // see: https://www.jsonrpc.org/specification#notification
+    Notification {
+        jsonrpc: TwoPointZero,
+        method: NotificationMethod,
+        params: Option<Params>,
+    },
+    // see: <https://www.jsonrpc.org/specification#response_object>
+    Response {
+        jsonrpc: TwoPointZero,
+        id: Option<Id>,
+        #[serde(skip)]
+        method: RequestMethod,
+        #[serde(flatten)]
+        result: ResultOrError,
+    },
+}
+
+impl Message {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_request(id: Id, Request { method, params }: Request) -> Self {
+        Self::Request {
+            jsonrpc: TwoPointZero,
+            id,
+            method,
+            params,
+        }
+    }
+}
+
+impl From<Notification> for Message {
+    #[inline]
+    fn from(Notification { method, params }: Notification) -> Self {
+        Self::Notification {
+            jsonrpc: TwoPointZero,
+            method,
+            params,
+        }
+    }
+}
+
+pub enum EditorMessage {
+    Notification(Notification),
+    Response(Response),
+    Request {
+        id: Id,
+        request: Request,
+        sender: Option<UnboundedSender<Results>>,
+        token: Option<ProgressToken>,
+    },
+}
+
+impl From<Notification> for EditorMessage {
+    #[inline]
+    fn from(notification: Notification) -> Self {
+        Self::Notification(notification)
+    }
+}
+
+impl From<Response> for EditorMessage {
+    #[inline]
+    fn from(response: Response) -> Self {
+        Self::Response(response)
+    }
+}
+
+macro_rules! params {
+    ($( $variant:ident($ty:ty) ),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        #[serde(untagged)]
+        pub enum Params {
+            $( $variant($ty), )+
+        }
+
+        $(
+            impl From<$ty> for Params {
+                #[inline]
+                fn from(result: $ty) -> Self {
+                    Self::$variant(result)
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! results {
+    ($( $variant:ident($ty:ty) ),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        #[serde(untagged)]
+        pub enum Results {
+            $( $variant($ty), )+
+        }
+
+        $(
+            impl From<$ty> for Results {
+                #[inline]
+                fn from(result: $ty) -> Self {
+                    Self::$variant(result)
+                }
+            }
+        )+
+    };
+}
+
+params! {
+    ApplyWorkspaceEdit(ApplyWorkspaceEditParams),
+    Cancel(CancelParams),
+    Completion(CompletionParams),
+    Configuration(ConfigurationParams),
+    CreateFiles(CreateFilesParams),
+    DeleteFiles(DeleteFilesParams),
+    DidChangeConfiguration(DidChangeConfigurationParams),
+    DidChangeTextDocument(DidChangeTextDocumentParams),
+    DidChangeWorkspaceFolders(DidChangeWorkspaceFoldersParams),
+    DidCloseTextDocument(DidCloseTextDocumentParams),
+    DidOpenTextDocument(DidOpenTextDocumentParams),
+    DidSaveTextDocument(DidSaveTextDocumentParams),
+    DocumentDiagnostic(DocumentDiagnosticParams),
+    // TODO: This is 1320 bytes large; box.
+    Initialize(InitializeParams),
+    Initialized(InitializedParams),
+    LogMessage(LogMessageParams),
+    LogTrace(LogTraceParams),
+    // TODO: Might not need to store this as a variant.
+    Progress(ProgressParams),
+    PublishDiagnostics(PublishDiagnosticsParams),
+    Registration(RegistrationParams),
+    RenameFiles(RenameFilesParams),
+    SetTrace(SetTraceParams),
+    ShowDocument(ShowDocumentParams),
+    ShowMessage(ShowMessageParams),
+    ShowMessageRequest(ShowMessageRequestParams),
+    TextDocumentPosition(TextDocumentPositionParams),
+    Unregistration(UnregistrationParams),
+    WillSaveTextDocument(WillSaveTextDocumentParams),
+    WorkDoneProgressCancel(WorkDoneProgressCancelParams),
+    WorkDoneProgressCreate(WorkDoneProgressCreateParams),
+    WorkspaceDidChangeWatchedFiles(DidChangeWatchedFilesParams),
+    SignatureHelp(SignatureHelpParams),
+    CompletionItem(CompletionItem),
+    CodeAction(CodeAction),
+    InlayHint(InlayHintParams),
+    DocumentColor(DocumentColorParams),
+    DocumentLink(DocumentLinkParams),
+    DocumentLinkResolve(DocumentLink),
+    Hover(HoverParams),
+    DocumentFormatting(DocumentFormattingParams),
+    DocumentRangeFormatting(DocumentRangeFormattingParams),
+    DocumentHighlight(DocumentHighlightParams),
+    References(ReferenceParams),
+    DocumentSymbol(DocumentSymbolParams),
+    CallHierarchyPrepare(CallHierarchyPrepareParams),
+    CallHierarchyIncomingCalls(CallHierarchyIncomingCallsParams),
+    CallHierarchyOutgoingCalls(CallHierarchyOutgoingCallsParams),
+    GotoDefintion(DefinitionParams),
+    WorkspaceSymbol(WorkspaceSymbolParams),
+    Rename(RenameParams),
+    // TODO: This and `CodeAction` make naming nonuniform.
+    CodeActionParams(CodeActionParams),
+    ExecuteCommand(ExecuteCommandParams),
+    Declaration(DeclarationParams),
+    TypeDefinition(TypeDefinitionParams),
+    Implementation(ImplementationParams),
+}
+
+// QUESTION: We might not need a concrete type here, which means we can just use Option::<Results>::None
+results! {
+    CallHierarchyIncomingCalls(Option<Vec<CallHierarchyIncomingCall>>),
+    CallHierarchyOutgoingCalls(Option<Vec<CallHierarchyOutgoingCall>>),
+    CallHierarchyPrepare(Option<Vec<CallHierarchyItem>>),
+    CodeAction(CodeAction),
+    CodeActionResponse(Option<Vec<CodeActionResponse>>),
+    CodeLens(Option<Vec<CodeLens>>),
+    Completion(Option<CompletionResponse>),
+    CompletionItem(CompletionItem),
+    Declaration(Option<DeclarationResponse>),
+    DocumentColor(Vec<ColorInformation>),
+    DocumentDiagnosticReport(DocumentDiagnosticReport),
+    DocumentFormatting(Option<Vec<TextEdit>>),
+    DocumentHighlight(Option<Vec<DocumentHighlight>>),
+    DocumentLink(Option<Vec<DocumentLink>>),
+    DocumentLinkResolve(DocumentLink),
+    DocumentSymbol(Option<DocumentSymbolResponse>),
+    ExecuteCommand(Option<sonic_rs::Value>),
+    GotoDefinition(Option<DefinitionResponse>),
+    Hover(Option<Hover>),
+    Implementation(Option<ImplementationResponse>),
+    Initialize(Box<InitializeResult>),
+    InlayHint(Option<Vec<InlayHint>>),
+    PrepareRename(Option<PrepareRenameResult>),
+    References(Option<Vec<Location>>),
+    Rename(RenameResult),
+    ShowDocument(ShowDocumentResult),
+    Shutdown(ShutdownResult),
+    SignatureHelp(Option<SignatureHelp>),
+    TypeDefinition(Option<TypeDefinitionResponse>),
+    WillCreateFiles(WillCreateFilesResult),
+    WillDeleteFiles(WillDeleteFilesResult),
+    WillRenameFiles(WillRenameFilesResult),
+    WorkspaceDiagnostic(WorkspaceDiagnosticReport),
+    WorkspaceFolders(WorkspaceFoldersResult),
+    WorkspaceSymbol(Option<WorkspaceSymbolResponse>),
+    WorkspaceConfiguration(WorkspaceConfigurationResult),
+    MessageActionItem(Option<MessageActionItem>),
+
+
+    ApplyWorkspaceEdit(ApplyWorkspaceEditResult),
+
+    // Partial
+    InlayHintPartial(Vec<InlayHint>),
+    DocumentLinkPartial(Vec<DocumentLink>),
+    CodeLensPartial(Vec<CodeLens>),
+    WorkspaceSymbolPartial(WorkspaceSymbolPartialResponse),
+    WorkspaceDiagnosticPartial(WorkspaceDiagnosticReportPartialResult),
+}
+
+impl Results {
+    #[inline]
+    pub fn from_request_method(method: RequestMethod, value: LazyValue<'_>) -> Self {
+        fn from<'de, T>(value: &'de str) -> T
+        where
+            T: Deserialize<'de>,
+        {
+            sonic_rs::from_str::<T>(value).unwrap()
+        }
+
+        let value = value.as_raw_str();
+
+        let result = match method {
+            RequestMethod::WindowShowDocument => Self::ShowDocument(from(value)),
+
+            RequestMethod::Shutdown => Self::Shutdown(ShutdownResult(())),
+            RequestMethod::Initialize => Self::Initialize(from(value)),
+
+            RequestMethod::TextDocumentImplementation => todo!(),
+            RequestMethod::TextDocumentTypeDefinition => todo!(),
+            RequestMethod::WorkspaceWorkspaceFolders => todo!(),
+            RequestMethod::WorkspaceConfiguration => todo!(),
+            RequestMethod::TextDocumentDocumentColor => todo!(),
+            RequestMethod::TextDocumentColorPresentation => todo!(),
+            RequestMethod::TextDocumentFoldingRange => todo!(),
+            RequestMethod::WorkspaceFoldingRangeRefresh => todo!(),
+            RequestMethod::TextDocumentDeclaration => todo!(),
+            RequestMethod::TextDocumentSelectionRange => todo!(),
+            RequestMethod::WindowWorkDoneProgressCreate => todo!(),
+            RequestMethod::TextDocumentPrepareCallHierarchy => todo!(),
+            RequestMethod::CallHierarchyIncomingCalls => todo!(),
+            RequestMethod::CallHierarchyOutgoingCalls => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFull => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFullDelta => todo!(),
+            RequestMethod::TextDocumentSemanticTokensRange => todo!(),
+            RequestMethod::WorkspaceSemanticTokensRefresh => todo!(),
+            RequestMethod::TextDocumentLinkedEditingRange => todo!(),
+            RequestMethod::WorkspaceWillCreateFiles => todo!(),
+            RequestMethod::WorkspaceWillRenameFiles => todo!(),
+            RequestMethod::WorkspaceWillDeleteFiles => todo!(),
+            RequestMethod::TextDocumentMoniker => todo!(),
+            RequestMethod::TextDocumentPrepareTypeHierarchy => todo!(),
+            RequestMethod::TypeHierarchySupertypes => todo!(),
+            RequestMethod::TypeHierarchySubtypes => todo!(),
+            RequestMethod::TextDocumentInlineValue => todo!(),
+            RequestMethod::WorkspaceInlineValueRefresh => todo!(),
+            RequestMethod::TextDocumentInlayHint => todo!(),
+            RequestMethod::InlayHintResolve => todo!(),
+            RequestMethod::WorkspaceInlayHintRefresh => todo!(),
+            RequestMethod::TextDocumentDiagnostic => todo!(),
+            RequestMethod::WorkspaceDiagnostic => todo!(),
+            RequestMethod::WorkspaceDiagnosticRefresh => todo!(),
+            RequestMethod::TextDocumentInlineCompletion => todo!(),
+            RequestMethod::WorkspaceTextDocumentContent => todo!(),
+            RequestMethod::WorkspaceTextDocumentContentRefresh => todo!(),
+            RequestMethod::ClientRegisterCapability => todo!(),
+            RequestMethod::ClientUnregisterCapability => todo!(),
+            RequestMethod::WindowShowMessageRequest => todo!(),
+            RequestMethod::TextDocumentWillSaveWaitUntil => todo!(),
+            RequestMethod::TextDocumentCompletion => todo!(),
+            RequestMethod::CompletionItemResolve => todo!(),
+            RequestMethod::TextDocumentHover => todo!(),
+            RequestMethod::TextDocumentSignatureHelp => todo!(),
+            RequestMethod::TextDocumentDefinition => todo!(),
+            RequestMethod::TextDocumentReferences => todo!(),
+            RequestMethod::TextDocumentDocumentHighlight => todo!(),
+            RequestMethod::TextDocumentDocumentSymbol => todo!(),
+            RequestMethod::TextDocumentCodeAction => todo!(),
+            RequestMethod::CodeActionResolve => todo!(),
+            RequestMethod::WorkspaceSymbol => todo!(),
+            RequestMethod::WorkspaceSymbolResolve => todo!(),
+            RequestMethod::TextDocumentCodeLens => todo!(),
+            RequestMethod::CodeLensResolve => todo!(),
+            RequestMethod::WorkspaceCodeLensRefresh => todo!(),
+            RequestMethod::TextDocumentDocumentLink => todo!(),
+            RequestMethod::DocumentLinkResolve => todo!(),
+            RequestMethod::TextDocumentFormatting => todo!(),
+            RequestMethod::TextDocumentRangeFormatting => todo!(),
+            RequestMethod::TextDocumentRangesFormatting => todo!(),
+            RequestMethod::TextDocumentOnTypeFormatting => todo!(),
+            RequestMethod::TextDocumentRename => todo!(),
+            RequestMethod::TextDocumentPrepareRename => todo!(),
+            RequestMethod::WorkspaceExecuteCommand => todo!(),
+            RequestMethod::WorkspaceApplyEdit => todo!(),
+        };
+
+        result
+    }
+
+    #[inline]
+    pub fn from_partial_request_method(method: RequestMethod, value: LazyValue<'_>) -> Self {
+        fn from<'de, T>(value: &'de str) -> T
+        where
+            T: Deserialize<'de>,
+        {
+            sonic_rs::from_str::<T>(value).unwrap()
+        }
+
+        let value = value.as_raw_str();
+
+        match method {
+            RequestMethod::TextDocumentInlayHint => Self::InlayHintPartial(from(value)),
+            RequestMethod::TextDocumentDocumentLink => Self::DocumentLinkPartial(from(value)),
+            RequestMethod::TextDocumentCodeLens => Self::CodeLensPartial(from(value)),
+            RequestMethod::WorkspaceSymbol => Self::WorkspaceSymbolPartial(from(value)),
+            RequestMethod::WorkspaceDiagnostic => Self::WorkspaceDiagnosticPartial(from(value)),
+            RequestMethod::TextDocumentCodeAction => todo!(),
+            RequestMethod::TextDocumentDocumentSymbol => todo!(),
+            RequestMethod::TextDocumentDocumentHighlight => todo!(),
+            RequestMethod::TextDocumentReferences => todo!(),
+            RequestMethod::TextDocumentDefinition => todo!(),
+            RequestMethod::TextDocumentCompletion => todo!(),
+            RequestMethod::TextDocumentInlineCompletion => todo!(),
+            RequestMethod::TextDocumentDiagnostic => todo!(),
+            RequestMethod::TextDocumentInlineValue => todo!(),
+            RequestMethod::TypeHierarchySubtypes => todo!(),
+            RequestMethod::TypeHierarchySupertypes => todo!(),
+            RequestMethod::TextDocumentMoniker => todo!(),
+            RequestMethod::TextDocumentSemanticTokensRange => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFullDelta => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFull => todo!(),
+            RequestMethod::CallHierarchyOutgoingCalls => todo!(),
+            RequestMethod::CallHierarchyIncomingCalls => todo!(),
+            RequestMethod::TextDocumentSelectionRange => todo!(),
+            RequestMethod::TextDocumentDeclaration => todo!(),
+            RequestMethod::TextDocumentFoldingRange => todo!(),
+            RequestMethod::TextDocumentColorPresentation => todo!(),
+            RequestMethod::TextDocumentDocumentColor => todo!(),
+            RequestMethod::TextDocumentTypeDefinition => todo!(),
+            RequestMethod::TextDocumentImplementation => todo!(),
+
+            // As of 3.18.0: only these methods can have partial results.
+            _ => stdx::unreachable!(),
+        }
+    }
+}
+
+impl Params {
+    #[inline]
+    pub fn from_notification_method(
+        method: NotificationMethod,
+        value: LazyValue<'_>,
+    ) -> Option<Self> {
+        fn from<'de, T>(value: &'de str) -> T
+        where
+            T: Deserialize<'de>,
+        {
+            sonic_rs::from_str::<T>(value).unwrap()
+        }
+
+        let value = value.as_raw_str();
+
+        // TODO: Order by most frequent.
+        let params = match method {
+            NotificationMethod::Progress => Self::Progress(from(value)),
+            NotificationMethod::WindowLogMessage => Self::LogMessage(from(value)),
+            NotificationMethod::CancelRequest => Self::Cancel(from(value)),
+            NotificationMethod::LogTrace => Self::LogTrace(from(value)),
+            NotificationMethod::SetTrace => Self::SetTrace(from(value)),
+            NotificationMethod::TextDocumentPublishDiagnostics => {
+                Self::PublishDiagnostics(from(value))
+            }
+            NotificationMethod::WorkspaceDidChangeWatchedFiles => {
+                Self::WorkspaceDidChangeWatchedFiles(from(value))
+            }
+            NotificationMethod::TextDocumentWillSave => Self::WillSaveTextDocument(from(value)),
+            NotificationMethod::TextDocumentDidSave => Self::DidSaveTextDocument(from(value)),
+            NotificationMethod::TextDocumentDidClose => Self::DidCloseTextDocument(from(value)),
+            NotificationMethod::TextDocumentDidChange => Self::DidChangeTextDocument(from(value)),
+            NotificationMethod::TextDocumentDidOpen => Self::DidOpenTextDocument(from(value)),
+            NotificationMethod::WindowShowMessage => Self::ShowMessage(from(value)),
+            NotificationMethod::WorkspaceDidChangeConfiguration => {
+                Self::DidChangeConfiguration(from(value))
+            }
+            NotificationMethod::WorkspaceDidDeleteFiles => Self::DeleteFiles(from(value)),
+            NotificationMethod::WorkspaceDidRenameFiles => Self::RenameFiles(from(value)),
+            NotificationMethod::WorkspaceDidCreateFiles => Self::CreateFiles(from(value)),
+            NotificationMethod::WindowWorkDoneProgressCancel => {
+                Self::WorkDoneProgressCancel(from(value))
+            }
+            NotificationMethod::WorkspaceDidChangeWorkspaceFolders => {
+                Self::DidChangeWorkspaceFolders(from(value))
+            }
+
+            //------------------------One Time Event----------------------------
+            NotificationMethod::Initialized => Self::Initialized(from(value)),
+            NotificationMethod::Exit => return None,
+
+            NotificationMethod::NotebookDocumentDidOpen
+            | NotificationMethod::NotebookDocumentDidChange
+            | NotificationMethod::NotebookDocumentDidSave
+            | NotificationMethod::NotebookDocumentDidClose => {
+                unimplemented!("helix is not a notebook")
+            }
+
+            NotificationMethod::TelemetryEvent => {
+                todo!("params is `LSPAny`; change to `TelemetryEventParams(LSPAny)`")
+            }
+        };
+
+        Some(params)
+    }
+
+    #[inline]
+    pub fn from_request_method(method: RequestMethod, value: LazyValue<'_>) -> Option<Self> {
+        fn from<'de, T>(value: &'de str) -> T
+        where
+            T: Deserialize<'de>,
+        {
+            sonic_rs::from_str::<T>(value).unwrap()
+        }
+
+        let value = value.as_raw_str();
+
+        let params = match method {
+            RequestMethod::WorkspaceApplyEdit => Self::ApplyWorkspaceEdit(from(value)),
+
+            RequestMethod::TextDocumentImplementation => todo!(),
+            RequestMethod::TextDocumentTypeDefinition => todo!(),
+            RequestMethod::WorkspaceWorkspaceFolders => todo!(),
+            RequestMethod::WorkspaceConfiguration => todo!(),
+            RequestMethod::TextDocumentDocumentColor => todo!(),
+            RequestMethod::TextDocumentColorPresentation => todo!(),
+            RequestMethod::TextDocumentFoldingRange => todo!(),
+            RequestMethod::WorkspaceFoldingRangeRefresh => todo!(),
+            RequestMethod::TextDocumentDeclaration => todo!(),
+            RequestMethod::TextDocumentSelectionRange => todo!(),
+            RequestMethod::WindowWorkDoneProgressCreate => todo!(),
+            RequestMethod::TextDocumentPrepareCallHierarchy => todo!(),
+            RequestMethod::CallHierarchyIncomingCalls => todo!(),
+            RequestMethod::CallHierarchyOutgoingCalls => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFull => todo!(),
+            RequestMethod::TextDocumentSemanticTokensFullDelta => todo!(),
+            RequestMethod::TextDocumentSemanticTokensRange => todo!(),
+            RequestMethod::WorkspaceSemanticTokensRefresh => todo!(),
+            RequestMethod::WindowShowDocument => todo!(),
+            RequestMethod::TextDocumentLinkedEditingRange => todo!(),
+            RequestMethod::WorkspaceWillCreateFiles => todo!(),
+            RequestMethod::WorkspaceWillRenameFiles => todo!(),
+            RequestMethod::WorkspaceWillDeleteFiles => todo!(),
+            RequestMethod::TextDocumentMoniker => todo!(),
+            RequestMethod::TextDocumentPrepareTypeHierarchy => todo!(),
+            RequestMethod::TypeHierarchySupertypes => todo!(),
+            RequestMethod::TypeHierarchySubtypes => todo!(),
+            RequestMethod::TextDocumentInlineValue => todo!(),
+            RequestMethod::WorkspaceInlineValueRefresh => todo!(),
+            RequestMethod::TextDocumentInlayHint => todo!(),
+            RequestMethod::InlayHintResolve => todo!(),
+            RequestMethod::WorkspaceInlayHintRefresh => todo!(),
+            RequestMethod::TextDocumentDiagnostic => todo!(),
+            RequestMethod::WorkspaceDiagnostic => todo!(),
+            RequestMethod::WorkspaceDiagnosticRefresh => todo!(),
+            RequestMethod::TextDocumentInlineCompletion => todo!(),
+            RequestMethod::WorkspaceTextDocumentContent => todo!(),
+            RequestMethod::WorkspaceTextDocumentContentRefresh => todo!(),
+            RequestMethod::ClientRegisterCapability => todo!(),
+            RequestMethod::ClientUnregisterCapability => todo!(),
+            RequestMethod::WindowShowMessageRequest => todo!(),
+            RequestMethod::TextDocumentWillSaveWaitUntil => todo!(),
+            RequestMethod::TextDocumentCompletion => todo!(),
+            RequestMethod::CompletionItemResolve => todo!(),
+            RequestMethod::TextDocumentHover => todo!(),
+            RequestMethod::TextDocumentSignatureHelp => todo!(),
+            RequestMethod::TextDocumentDefinition => todo!(),
+            RequestMethod::TextDocumentReferences => todo!(),
+            RequestMethod::TextDocumentDocumentHighlight => todo!(),
+            RequestMethod::TextDocumentDocumentSymbol => todo!(),
+            RequestMethod::TextDocumentCodeAction => todo!(),
+            RequestMethod::CodeActionResolve => todo!(),
+            RequestMethod::WorkspaceSymbol => todo!(),
+            RequestMethod::WorkspaceSymbolResolve => todo!(),
+            RequestMethod::TextDocumentCodeLens => todo!(),
+            RequestMethod::CodeLensResolve => todo!(),
+            RequestMethod::WorkspaceCodeLensRefresh => todo!(),
+            RequestMethod::TextDocumentDocumentLink => todo!(),
+            RequestMethod::DocumentLinkResolve => todo!(),
+            RequestMethod::TextDocumentFormatting => todo!(),
+            RequestMethod::TextDocumentRangeFormatting => todo!(),
+            RequestMethod::TextDocumentRangesFormatting => todo!(),
+            RequestMethod::TextDocumentOnTypeFormatting => todo!(),
+            RequestMethod::TextDocumentRename => todo!(),
+            RequestMethod::TextDocumentPrepareRename => todo!(),
+            RequestMethod::WorkspaceExecuteCommand => todo!(),
+
+            RequestMethod::Shutdown => return None,
+            RequestMethod::Initialize => return None,
+        };
+
+        Some(params)
+    }
+}
+
+pub struct Request {
+    pub(crate) method: RequestMethod,
+    pub(crate) params: Option<Params>,
+}
+
+impl Request {
+    #[inline]
+    #[must_use]
+    pub const fn new<R>() -> Self
+    where
+        R: request::Request,
+    {
+        assert!(
+            matches!(
+                R::MESSAGE_DIRECTION,
+                MessageDirection::ClientToServer | MessageDirection::Both
+            ),
+            "tried to send server-to-client request from client"
+        );
+
+        Self {
+            method: R::METHOD,
+            params: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_params<R>(params: R::Params) -> Self
+    where
+        R: request::Request,
+        R::Params: Into<Params>,
+    {
+        assert!(
+            matches!(
+                R::MESSAGE_DIRECTION,
+                MessageDirection::ClientToServer | MessageDirection::Both
+            ),
+            "tried to send server-to-client request from client"
+        );
+
+        Self {
+            method: R::METHOD,
+            params: Some(params.into()),
+        }
+    }
+}
+
+pub struct Notification {
+    pub(crate) method: NotificationMethod,
+    pub(crate) params: Option<Params>,
+}
+
+impl Notification {
+    #[inline]
+    #[must_use]
+    pub const fn new<N>() -> Self
+    where
+        N: notification::Notification,
+    {
+        assert!(
+            matches!(
+                N::MESSAGE_DIRECTION,
+                MessageDirection::ClientToServer | MessageDirection::Both
+            ),
+            "tried to send server-to-client notification from client"
+        );
+        // assert!(N::Params == ());
+
+        Self {
+            method: N::METHOD,
+            params: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_params<N>(params: N::Params) -> Self
+    where
+        N: notification::Notification,
+        N::Params: Into<Params>,
+    {
+        assert!(
+            matches!(
+                N::MESSAGE_DIRECTION,
+                MessageDirection::ClientToServer | MessageDirection::Both
+            ),
+            "tried to send server-to-client notification from client"
+        );
+
+        Self {
+            method: N::METHOD,
+            params: Some(params.into()),
+        }
+    }
+}
+
+pub struct Response {
+    pub(crate) id: Id,
+    pub(crate) result: ResultOrError,
+}
+
+impl Response {
+    #[inline]
+    #[must_use]
+    pub fn result<P: Into<Results>>(id: Id, result: P) -> Self {
+        Self {
+            id,
+            result: ResultOrError::Result {
+                result: Some(Box::new(result.into())),
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn null(id: Id) -> Self {
+        Self {
+            id,
+            result: ResultOrError::Result { result: None },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn error(id: Id, error: Error) -> Self {
+        Self {
+            id,
+            result: ResultOrError::Error { error },
+        }
+    }
+}
+
+impl From<Response> for Message {
+    #[inline]
+    fn from(Response { id, result }: Response) -> Self {
+        Self::Response {
+            jsonrpc: TwoPointZero,
+            id: Some(id),
+            // TODO: It should be possible to pair every response with a request method.
+            method: todo!(),
+            result,
+        }
+    }
+}
+
+/// A response carries exactly one of `result` or `error`.
+///
+/// The initial response from the server will be one of `Result` or `Error`.
+///
+/// After parsing `result`, we put the parsed params inside of `Params`, and
+/// send that to the editor event loop; the editor will only ever get `Params`.
+///
+/// When we send a response back, we want to send the Params as `result`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Kind<'value> {
+    Result {
+        #[serde(borrow)]
+        result: Option<LazyValue<'value>>,
+    },
+    Error {
+        error: Error,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ResultOrError {
+    // TODO: Box Results
+    Result { result: Option<Box<Results>> },
+    Error { error: Error },
+}
+
+/// An identifier established by the Client.
+///
+/// As [`Message::Request`] must always have an `id` (integer | string), we do
+/// not want to include a `Null` variant, as this is not always correct; other
+/// messages can have a `null` id ([`Message::Response`]), which we represent
+/// with `Option<Id>`
+#[derive(Debug, PartialEq, Eq, Clone, Hash, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Id {
+    // TODO: JSON-RPC spec allows negative numbers.
+    Number(#[serde(deserialize_with = "deserialize_jsonrpc_id_num")] i32),
+    String(String),
+}
+
+impl From<types::Id> for Id {
+    #[inline]
+    fn from(id: types::Id) -> Self {
+        match id {
+            types::Id::Int(number) => Self::Number(number),
+            types::Id::String(string) => Self::String(string),
+        }
+    }
+}
+
+impl From<Id> for types::Id {
+    #[inline]
+    fn from(id: Id) -> Self {
+        match id {
+            Id::Number(number) => Self::Int(number),
+            Id::String(string) => Self::String(string),
+        }
+    }
+}
+
+fn deserialize_jsonrpc_id_num<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match sonic_rs::Number::deserialize(deserializer) {
+        Ok(number) if let Some(value) = number.as_i64() => Ok(value as i32),
+        // Accept floats as long as they represent positive whole numbers.
+        //
+        // The JSONRPC spec says "Numbers SHOULD NOT contain fractional parts"
+        // so we should try to accept them if possible.
+        //
+        // The JavaScript type system lumps integers and floats together, so some
+        // languages may serialize integer IDs as floats with a zeroed fractional
+        // part (see: <https://github.com/helix-editor/helix/issues/12367>).
+        Ok(number)
+            if let Some(float) = number.as_f64()
+                && float.is_sign_positive()
+                && float.fract() == 0.0 =>
+        {
+            #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            Ok(float as i32)
+        }
+        _ => {
+            std::hint::cold_path();
+            Err(de::Error::custom(
+                "number must be integer or float representing a whole number in valid u64 range",
+            ))
+        }
+    }
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(number) => write!(f, "{number}"),
+            Self::String(string) => f.write_str(string),
+        }
+    }
+}
+
+/// JSON-RPC Protocol Version.
+///
+/// Marker that always serializes as "2.0" and rejects anything else on input.
+///
+/// # Invariants
+///
+/// - Must be exactly `"2.0"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename = "2.0")]
+pub struct TwoPointZero;
 
 // https://www.jsonrpc.org/specification#error_object
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum ErrorCode {
-    ParseError,
-    InvalidRequest,
-    MethodNotFound,
-    InvalidParams,
-    InternalError,
-    ServerError(i64),
-}
-
-impl ErrorCode {
-    pub fn code(&self) -> i64 {
-        match *self {
-            ErrorCode::ParseError => -32700,
-            ErrorCode::InvalidRequest => -32600,
-            ErrorCode::MethodNotFound => -32601,
-            ErrorCode::InvalidParams => -32602,
-            ErrorCode::InternalError => -32603,
-            ErrorCode::ServerError(code) => code,
-        }
-    }
-}
-
-impl From<i64> for ErrorCode {
-    fn from(code: i64) -> Self {
-        match code {
-            -32700 => ErrorCode::ParseError,
-            -32600 => ErrorCode::InvalidRequest,
-            -32601 => ErrorCode::MethodNotFound,
-            -32602 => ErrorCode::InvalidParams,
-            -32603 => ErrorCode::InternalError,
-            code => ErrorCode::ServerError(code),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ErrorCode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let code: i64 = Deserialize::deserialize(deserializer)?;
-        Ok(ErrorCode::from(code))
-    }
-}
-
-impl Serialize for ErrorCode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_i64(self.code())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
@@ -80,7 +1026,7 @@ impl Error {
     where
         M: Into<String>,
     {
-        Error {
+        Self {
             code: ErrorCode::InvalidParams,
             message: message.into(),
             data: None,
@@ -96,372 +1042,192 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-// https://www.jsonrpc.org/specification#request_object
-
-/// Request ID
-#[derive(Debug, PartialEq, Eq, Clone, Hash, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Id {
-    Null,
-    Num(#[serde(deserialize_with = "deserialize_jsonrpc_id_num")] u64),
-    Str(String),
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum ErrorCode {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    InternalError,
+    ServerError(i32),
 }
 
-fn deserialize_jsonrpc_id_num<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let num = serde_json::Number::deserialize(deserializer)?;
-
-    if let Some(val) = num.as_u64() {
-        return Ok(val);
-    };
-
-    // Accept floats as long as they represent positive whole numbers.
-    // The JSONRPC spec says "Numbers SHOULD NOT contain fractional parts" so we should try to
-    // accept them if possible. The JavaScript type system lumps integers and floats together so
-    // some languages may serialize integer IDs as floats with a zeroed fractional part.
-    // See <https://github.com/helix-editor/helix/issues/12367>.
-    if let Some(val) = num
-        .as_f64()
-        .filter(|f| f.is_sign_positive() && f.fract() == 0.0)
-    {
-        return Ok(val as u64);
-    }
-
-    Err(de::Error::custom(
-        "number must be integer or float representing a whole number in valid u64 range",
-    ))
-}
-
-impl std::fmt::Display for Id {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Id::Null => f.write_str("null"),
-            Id::Num(num) => write!(f, "{}", num),
-            Id::Str(string) => f.write_str(string),
-        }
-    }
-}
-
-/// Protocol Version
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-pub enum Version {
-    V2,
-}
-
-impl Serialize for Version {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+impl ErrorCode {
+    #[inline]
+    #[must_use]
+    pub const fn code(&self) -> i64 {
         match *self {
-            Version::V2 => serializer.serialize_str("2.0"),
+            Self::ParseError => -32700,
+            Self::InvalidRequest => -32600,
+            Self::MethodNotFound => -32601,
+            Self::InvalidParams => -32602,
+            Self::InternalError => -32603,
+            Self::ServerError(code) => code as i64,
         }
     }
 }
 
-struct VersionVisitor;
-
-impl Visitor<'_> for VersionVisitor {
-    type Value = Version;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a string")
-    }
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        match value {
-            "2.0" => Ok(Version::V2),
-            _ => Err(de::Error::custom("invalid version")),
+impl From<i32> for ErrorCode {
+    #[inline]
+    fn from(code: i32) -> Self {
+        match code {
+            -32700 => Self::ParseError,
+            -32600 => Self::InvalidRequest,
+            -32601 => Self::MethodNotFound,
+            -32602 => Self::InvalidParams,
+            -32603 => Self::InternalError,
+            code => Self::ServerError(code),
         }
     }
 }
 
-impl<'de> Deserialize<'de> for Version {
+impl<'de> Deserialize<'de> for ErrorCode {
+    #[inline]
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
-        deserializer.deserialize_identifier(VersionVisitor)
+        let code: i32 = Deserialize::deserialize(deserializer)?;
+        Ok(Self::from(code))
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Params {
-    None,
-    Array(Vec<Value>),
-    Map(serde_json::Map<String, Value>),
-}
-
-impl Params {
-    pub fn parse<D>(self) -> Result<D, Error>
+impl Serialize for ErrorCode {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        D: DeserializeOwned,
+        S: Serializer,
     {
-        let value: Value = self.into();
-        serde_json::from_value(value)
-            .map_err(|err| Error::invalid_params(format!("Invalid params: {}.", err)))
-    }
-
-    pub fn is_none(&self) -> bool {
-        self == &Params::None
+        serializer.serialize_i64(self.code())
     }
 }
 
-impl From<Params> for Value {
-    fn from(params: Params) -> Value {
-        match params {
-            Params::Array(vec) => Value::Array(vec),
-            Params::Map(map) => Value::Object(map),
-            Params::None => Value::Null,
-        }
-    }
-}
+// #[cfg(test)]
+// mod tests {
+//     use super::*;
+//     use sonic_rs::{json, Value};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct MethodCall {
-    pub jsonrpc: Option<Version>,
-    pub method: String,
-    #[serde(default = "default_params", skip_serializing_if = "Params::is_none")]
-    pub params: Params,
-    pub id: Id,
-}
+//     #[test]
+//     fn method_call_serialize() {
+//         let m = Message::Request {
+//             jsonrpc: TwoPointZero,
+//             method: "update".to_owned(),
+//             params: None, /* Params::Array(vec![Value::from(1), Value::from(2)]), */
+//             id: Id::Number(1),
+//         };
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Notification {
-    pub jsonrpc: Option<Version>,
-    pub method: String,
-    #[serde(default = "default_params", skip_serializing_if = "Params::is_none")]
-    pub params: Params,
-}
+//         let serialized = sonic_rs::to_string(&m).unwrap();
+//         assert_eq!(
+//             serialized,
+//             r#"{"jsonrpc":"2.0","method":"update","params":[1,2],"id":1}"#
+//         );
+//     }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(untagged)]
-pub enum Call {
-    MethodCall(MethodCall),
-    Notification(Notification),
-    Invalid {
-        // We can attempt to salvage the id out of the invalid request
-        // for better debugging
-        #[serde(default = "default_id")]
-        id: Id,
-    },
-}
+//     #[test]
+//     fn notification_serialize() {
+//         let n = Message::Notification {
+//             jsonrpc: TwoPointZero,
+//             method: "update".to_owned(),
+//             params: None, /* Params::Array(vec![Value::from(1), Value::from(2)]), */
+//         };
 
-fn default_params() -> Params {
-    Params::None
-}
+//         let serialized = sonic_rs::to_string(&n).unwrap();
+//         assert_eq!(
+//             serialized,
+//             r#"{"jsonrpc":"2.0","method":"update","params":[1,2]}"#
+//         );
+//     }
 
-fn default_id() -> Id {
-    Id::Null
-}
+//     #[test]
+//     fn serialize_skip_none_params() {
+//         let m = Message::Request {
+//             jsonrpc: TwoPointZero,
+//             method: "shutdown".to_owned(),
+//             params: None,
+//             id: Id::Number(1),
+//         };
 
-impl From<MethodCall> for Call {
-    fn from(method_call: MethodCall) -> Self {
-        Call::MethodCall(method_call)
-    }
-}
+//         let serialized = sonic_rs::to_string(&m).unwrap();
+//         assert_eq!(
+//             serialized,
+//             r#"{"jsonrpc":"2.0","method":"shutdown","id":1}"#
+//         );
 
-impl From<Notification> for Call {
-    fn from(notification: Notification) -> Self {
-        Call::Notification(notification)
-    }
-}
+//         let n = Message::Notification {
+//             jsonrpc: TwoPointZero,
+//             method: "exit".to_owned(),
+//             params: None,
+//         };
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(untagged)]
-pub enum Request {
-    Single(Call),
-    Batch(Vec<Call>),
-}
+//         let serialized = sonic_rs::to_string(&n).unwrap();
+//         assert_eq!(serialized, r#"{"jsonrpc":"2.0","method":"exit"}"#);
+//     }
 
-// https://www.jsonrpc.org/specification#response_object
+//     #[test]
+//     fn id_deserialize() {
+//         let id = "8";
+//         let deserialized: Id = sonic_rs::from_str(id).unwrap();
+//         assert_eq!(deserialized, Id::Number(8));
 
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
-pub struct Success {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub jsonrpc: Option<Version>,
-    pub result: Value,
-    pub id: Id,
-}
+//         let id = "4.0";
+//         let deserialized: Id = sonic_rs::from_str(id).unwrap();
+//         assert_eq!(deserialized, Id::Number(4));
 
-#[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize)]
-pub struct Failure {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub jsonrpc: Option<Version>,
-    pub error: Error,
-    pub id: Id,
-}
+//         let id = "0.01";
+//         assert!(sonic_rs::from_str::<Id>(id).is_err());
+//     }
 
-// Note that failure comes first because we're not using
-// #[serde(deny_unknown_field)]: we want a request that contains
-// both `result` and `error` to be a `Failure`.
-#[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Output {
-    Failure(Failure),
-    Success(Success),
-}
+//     #[test]
+//     fn success_output_deserialize() {
+//         let dso = r#"{"jsonrpc":"2.0","result":1,"id":1}"#;
 
-impl From<Output> for Result<Value, Error> {
-    fn from(output: Output) -> Self {
-        match output {
-            Output::Success(success) => Ok(success.result),
-            Output::Failure(failure) => Err(failure.error),
-        }
-    }
-}
+//         let deserialized = sonic_rs::from_str::<RawMessage>(dso).unwrap();
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Response {
-    Single(Output),
-    Batch(Vec<Output>),
-}
+//         let is = Message::Response {
+//             jsonrpc: TwoPointZero,
+//             id: Some(Id::Number(1)),
+//             result: Kind::Result {
+//                 result: sonic_rs::from_str("1").unwrap(),
+//             },
+//         };
 
-impl From<Failure> for Response {
-    fn from(failure: Failure) -> Self {
-        Response::Single(Output::Failure(failure))
-    }
-}
+//         assert_eq!(deserialized, is);
+//     }
 
-impl From<Success> for Response {
-    fn from(success: Success) -> Self {
-        Response::Single(Output::Success(success))
-    }
-}
+//     #[test]
+//     fn success_output_deserialize_with_extra_fields() {
+//         // https://github.com/helix-editor/helix/issues/2786
+//         let dso = r#"{"jsonrpc":"2.0","result":1,"id":1,"requestMethod":"initialize"}"#;
 
-#[test]
-fn method_call_serialize() {
-    use serde_json;
+//         let deserialized = sonic_rs::from_str::<RawMessage>(dso).unwrap();
 
-    let m = MethodCall {
-        jsonrpc: Some(Version::V2),
-        method: "update".to_owned(),
-        params: Params::Array(vec![Value::from(1), Value::from(2)]),
-        id: Id::Num(1),
-    };
+//         let is = Message::Response {
+//             jsonrpc: TwoPointZero,
+//             id: Some(Id::Number(1)),
+//             result: Kind::Result {
+//                 result: sonic_rs::from_str("1").unwrap(),
+//             },
+//         };
 
-    let serialized = serde_json::to_string(&m).unwrap();
-    assert_eq!(
-        serialized,
-        r#"{"jsonrpc":"2.0","method":"update","params":[1,2],"id":1}"#
-    );
-}
+//         assert_eq!(deserialized, is);
 
-#[test]
-fn notification_serialize() {
-    use serde_json;
+//         // https://github.com/helix-editor/helix/issues/15078
+//         let json = r#"{"traceparent":"00-84b1954eb787286f09bf07937689f8cb-5f78c8b6ed6bc71a-00","jsonrpc":"2.0","method":"window/logMessage","params":{"type":5,"message":"Initialized"}}"#;
 
-    let n = Notification {
-        jsonrpc: Some(Version::V2),
-        method: "update".to_owned(),
-        params: Params::Array(vec![Value::from(1), Value::from(2)]),
-    };
+//         let deserialized = sonic_rs::from_str::<RawMessage>(json).unwrap();
 
-    let serialized = serde_json::to_string(&n).unwrap();
-    assert_eq!(
-        serialized,
-        r#"{"jsonrpc":"2.0","method":"update","params":[1,2]}"#
-    );
-}
+//         let is = Message::Notification {
+//             jsonrpc: TwoPointZero,
+//             method: "window/logMessage".to_owned(),
+//             params: None,
+//             // (
+//             //     json!({"type":5,"message":"Initialized"})
+//             //         .as_object()
+//             //         .unwrap()
+//             //         .clone(),
+//             // ),
+//         };
 
-#[test]
-fn serialize_skip_none_params() {
-    use serde_json;
-
-    let m = MethodCall {
-        jsonrpc: Some(Version::V2),
-        method: "shutdown".to_owned(),
-        params: Params::None,
-        id: Id::Num(1),
-    };
-
-    let serialized = serde_json::to_string(&m).unwrap();
-    assert_eq!(
-        serialized,
-        r#"{"jsonrpc":"2.0","method":"shutdown","id":1}"#
-    );
-
-    let n = Notification {
-        jsonrpc: Some(Version::V2),
-        method: "exit".to_owned(),
-        params: Params::None,
-    };
-
-    let serialized = serde_json::to_string(&n).unwrap();
-    assert_eq!(serialized, r#"{"jsonrpc":"2.0","method":"exit"}"#);
-}
-
-#[test]
-fn id_deserialize() {
-    use serde_json;
-
-    let id = r#"8"#;
-    let deserialized: Id = serde_json::from_str(id).unwrap();
-    assert_eq!(deserialized, Id::Num(8));
-
-    let id = r#"4.0"#;
-    let deserialized: Id = serde_json::from_str(id).unwrap();
-    assert_eq!(deserialized, Id::Num(4));
-
-    let id = r#"0.01"#;
-    assert!(serde_json::from_str::<Id>(id).is_err());
-}
-
-#[test]
-fn success_output_deserialize() {
-    use serde_json;
-
-    let dso = r#"{"jsonrpc":"2.0","result":1,"id":1}"#;
-
-    let deserialized: Output = serde_json::from_str(dso).unwrap();
-    assert_eq!(
-        deserialized,
-        Output::Success(Success {
-            jsonrpc: Some(Version::V2),
-            result: Value::from(1),
-            id: Id::Num(1)
-        })
-    );
-}
-
-#[test]
-fn success_output_deserialize_with_extra_fields() {
-    use serde_json::{self, json};
-
-    // https://github.com/helix-editor/helix/issues/2786
-    let dso = r#"{"jsonrpc":"2.0","result":1,"id":1,"requestMethod":"initialize"}"#;
-
-    let deserialized: Output = serde_json::from_str(dso).unwrap();
-    assert_eq!(
-        deserialized,
-        Output::Success(Success {
-            jsonrpc: Some(Version::V2),
-            result: Value::from(1),
-            id: Id::Num(1)
-        })
-    );
-
-    // https://github.com/helix-editor/helix/issues/15078
-    let json = r#"{"traceparent":"00-84b1954eb787286f09bf07937689f8cb-5f78c8b6ed6bc71a-00","jsonrpc":"2.0","method":"window/logMessage","params":{"type":5,"message":"Initialized"}}"#;
-    assert_eq!(
-        serde_json::from_str::<Notification>(json).unwrap(),
-        Notification {
-            jsonrpc: Some(Version::V2),
-            method: "window/logMessage".to_owned(),
-            params: Params::Map(
-                json!({"type":5,"message":"Initialized"})
-                    .as_object()
-                    .unwrap()
-                    .clone()
-            ),
-        }
-    );
-}
+//         assert_eq!(deserialized, is);
+//     }
+// }

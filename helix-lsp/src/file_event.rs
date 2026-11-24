@@ -1,9 +1,9 @@
-use std::{collections::HashMap, path::PathBuf, sync::Weak};
-
+use crate::{LanguageServer, LanguageServerId};
 use globset::{GlobBuilder, GlobSetBuilder};
+use std::{collections::HashMap, path::PathBuf, sync::Weak};
+use stdx::Url;
 use tokio::sync::mpsc;
-
-use crate::{lsp, Client, LanguageServerId};
+use types::{DidChangeWatchedFilesRegistrationOptions, FileChangeType, FileEvent, GlobPattern};
 
 enum Event {
     FileChanged {
@@ -11,9 +11,9 @@ enum Event {
     },
     Register {
         client_id: LanguageServerId,
-        client: Weak<Client>,
+        client: Weak<LanguageServer>,
         registration_id: String,
-        options: lsp::DidChangeWatchedFilesRegistrationOptions,
+        options: DidChangeWatchedFilesRegistrationOptions,
     },
     Unregister {
         client_id: LanguageServerId,
@@ -26,7 +26,7 @@ enum Event {
 
 #[derive(Default)]
 struct ClientState {
-    client: Weak<Client>,
+    client: Weak<LanguageServer>,
     registered: HashMap<String, globset::GlobSet>,
 }
 
@@ -60,9 +60,9 @@ impl Handler {
     pub fn register(
         &self,
         client_id: LanguageServerId,
-        client: Weak<Client>,
+        client: Weak<LanguageServer>,
         registration_id: String,
-        options: lsp::DidChangeWatchedFilesRegistrationOptions,
+        options: DidChangeWatchedFilesRegistrationOptions,
     ) {
         let _ = self.tx.send(Event::Register {
             client_id,
@@ -106,20 +106,22 @@ impl Handler {
                             log::warn!("LSP client was dropped: {id}");
                             return false;
                         };
-                        let Ok(uri) = lsp::Url::from_file_path(&path) else {
+                        let Ok(uri) = Url::from_file_path(&path) else {
                             return true;
                         };
                         log::debug!(
                             "Sending didChangeWatchedFiles notification to client '{}'",
                             client.name()
                         );
-                        client.did_change_watched_files(vec![lsp::FileEvent {
+
+                        client.did_change_watched_files(vec![FileEvent {
                             uri,
-                            // We currently always send the CHANGED state
+                            // We currently always send the Changed state
                             // since we don't actually have more context at
                             // the moment.
-                            typ: lsp::FileChangeType::CHANGED,
+                            kind: FileChangeType::Changed,
                         }]);
+
                         true
                     });
                 }
@@ -140,7 +142,7 @@ impl Handler {
 
                     let mut builder = GlobSetBuilder::new();
                     for watcher in ops.watchers {
-                        if let lsp::GlobPattern::String(pattern) = watcher.glob_pattern {
+                        if let GlobPattern::Pattern(pattern) = watcher.glob_pattern {
                             if let Ok(glob) = GlobBuilder::new(&pattern).build() {
                                 builder.add(glob);
                             }

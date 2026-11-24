@@ -1,6 +1,10 @@
 use std::{borrow::Cow, fmt};
 
-use helix_lsp::{lsp, LanguageServerId};
+use log::debug;
+use lsp::{
+    types::{CodeAction, CodeActionResponse},
+    LanguageServerId,
+};
 
 use crate::{DocumentId, Editor};
 
@@ -49,41 +53,52 @@ impl Action {
     /// Builds an `Action` from an LSP code action or command.
     pub fn lsp(
         server_id: LanguageServerId,
-        action: lsp::CodeActionOrCommand,
+        action: CodeActionResponse,
         doc_id: DocumentId,
         version: i32,
     ) -> Self {
         let title = match &action {
-            lsp::CodeActionOrCommand::CodeAction(action) => action.title.clone(),
-            lsp::CodeActionOrCommand::Command(command) => command.title.clone(),
+            CodeActionResponse::CodeAction(action) => action.title.clone(),
+            CodeActionResponse::Command(command) => command.title.clone(),
         };
+
         let priority = lsp_code_action_priority(&action);
 
         Self::new(title, priority, move |editor| {
+            // TODO: Why is this not being captured properly?
+            let action = action.clone();
+
             if editor.document(doc_id).map(|doc| doc.version()) != Some(version) {
                 editor.set_error("Document changed since code actions were requested");
                 return;
             }
+
             let Some(language_server) = editor.language_server_by_id(server_id) else {
                 editor.set_error("Language Server disappeared");
                 return;
             };
+
             let offset_encoding = language_server.offset_encoding();
-            match &action {
-                lsp::CodeActionOrCommand::Command(command) => {
-                    log::debug!("code action command: {:?}", command);
-                    editor.execute_lsp_command(command.clone(), server_id);
+
+            match action {
+                CodeActionResponse::Command(command) => {
+                    debug!("code action command: {:?}", command);
+                    editor.execute_lsp_command(server_id, command.clone());
                 }
-                lsp::CodeActionOrCommand::CodeAction(code_action) => {
-                    log::debug!("code action: {:?}", code_action);
-                    // We support lsp "codeAction/resolve" for `edit` and `command` fields.
+                CodeActionResponse::CodeAction(code_action) => {
+                    debug!("code action: {:?}", code_action);
+
+                    // We support LSP `codeAction/resolve` for `edit` and `command` fields.
                     let resolved;
+
                     let code_action = if code_action.edit.is_none() || code_action.command.is_none()
                     {
                         resolved = language_server
-                            .resolve_code_action(code_action)
-                            .and_then(|future| helix_lsp::block_on(future).ok());
-                        resolved.as_ref().unwrap_or(code_action)
+                            // TODO: Remove clone.
+                            .resolve_code_action(code_action.clone())
+                            .and_then(|future| lsp::block_on(future).ok());
+
+                        resolved.unwrap_or(code_action)
                     } else {
                         code_action
                     };
@@ -92,10 +107,10 @@ impl Action {
                         let _ = editor.apply_workspace_edit(offset_encoding, workspace_edit);
                     }
 
-                    // If a code action provides both an edit and a command the edit is applied
-                    // first, then the command.
+                    // If a code action provides both an edit and a command the
+                    // edit is applied first, then the command.
                     if let Some(command) = &code_action.command {
-                        editor.execute_lsp_command(command.clone(), server_id);
+                        editor.execute_lsp_command(server_id, command.clone());
                     }
                 }
             }
@@ -108,13 +123,12 @@ impl Action {
 /// This roughly matches VSCode's ordering: code actions are sorted first by the category declared
 /// on the `kind` field, then by whether they fix a diagnostic, then by whether they are marked
 /// preferred. See <https://github.com/microsoft/vscode/blob/eaec601dd69aeb4abb63b9601a6f44308c8d8c6e/src/vs/editor/contrib/codeAction/browser/codeActionWidget.ts>.
-fn lsp_code_action_priority(action: &lsp::CodeActionOrCommand) -> u8 {
+fn lsp_code_action_priority(action: &CodeActionResponse) -> u8 {
     // The `kind` field is open ended in the LSP spec, but in practice a closed set of common values
     // (mostly suggested by the spec) is used. VSCode shows these as menu headers; we don't, but we
     // sort by them the same way.
-    let category = if let lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
-        kind: Some(kind),
-        ..
+    let category = if let CodeActionResponse::CodeAction(CodeAction {
+        kind: Some(kind), ..
     }) = action
     {
         let mut components = kind.as_str().split('.');
@@ -136,14 +150,14 @@ fn lsp_code_action_priority(action: &lsp::CodeActionOrCommand) -> u8 {
     };
     let fixes_diagnostic = matches!(
         action,
-        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+        CodeActionResponse::CodeAction(CodeAction {
             diagnostics: Some(diagnostics),
             ..
         }) if !diagnostics.is_empty()
     );
     let is_preferred = matches!(
         action,
-        lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+        CodeActionResponse::CodeAction(CodeAction {
             is_preferred: Some(true),
             ..
         })

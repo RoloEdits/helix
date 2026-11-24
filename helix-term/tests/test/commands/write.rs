@@ -4,7 +4,6 @@ use std::{
 };
 
 use helix_core::diagnostic::Severity;
-use helix_stdx::path;
 use helix_view::doc;
 
 use super::*;
@@ -119,7 +118,7 @@ async fn test_write_quit_fail() -> anyhow::Result<()> {
 
             let doc = docs.pop().unwrap();
             assert_eq!(
-                Some(path::normalize(file.path())),
+                Some(stdx::path::normalize(file.path())),
                 doc.path().map(ToOwned::to_owned)
             );
             assert_eq!(&Severity::Error, app.editor.get_status().unwrap().1);
@@ -363,7 +362,7 @@ async fn test_write_scratch_to_new_path() -> anyhow::Result<()> {
 
             let doc = docs.pop().unwrap();
             assert_eq!(
-                Some(path::normalize(file.path())),
+                Some(stdx::path::normalize(file.path())),
                 doc.path().map(ToOwned::to_owned)
             );
         }),
@@ -392,7 +391,7 @@ async fn test_write_scratch_to_new_path_force_creates_file() -> anyhow::Result<(
 
             let doc = docs.pop().unwrap();
             assert_eq!(
-                Some(path::normalize(&new_path)),
+                Some(stdx::path::normalize(&new_path)),
                 doc.path().map(ToOwned::to_owned)
             );
         }),
@@ -517,7 +516,7 @@ async fn test_write_new_path() -> anyhow::Result<()> {
                 Some(&|app| {
                     let doc = doc!(app.editor);
                     assert!(!app.editor.is_err());
-                    assert_eq!(&path::normalize(file1.path()), doc.path().unwrap());
+                    assert_eq!(&stdx::path::normalize(file1.path()), doc.path().unwrap());
                 }),
             ),
             (
@@ -525,7 +524,7 @@ async fn test_write_new_path() -> anyhow::Result<()> {
                 Some(&|app| {
                     let doc = doc!(app.editor);
                     assert!(!app.editor.is_err());
-                    assert_eq!(&path::normalize(file2.path()), doc.path().unwrap());
+                    assert_eq!(&stdx::path::normalize(file2.path()), doc.path().unwrap());
                     assert!(app.editor.document_by_path(file1.path()).is_none());
                 }),
             ),
@@ -882,7 +881,7 @@ async fn test_symlink_write_fail() -> anyhow::Result<()> {
 
             let doc = docs.pop().unwrap();
             assert_eq!(
-                Some(path::normalize(&symlink_path)),
+                Some(stdx::path::normalize(&symlink_path)),
                 doc.path().map(ToOwned::to_owned)
             );
             assert_eq!(&Severity::Error, app.editor.get_status().unwrap().1);
@@ -970,7 +969,7 @@ async fn test_hardlink_write() -> anyhow::Result<()> {
         LineFeedHandling::Native.apply("the gostak distims the doshes"),
         file_content
     );
-    assert!(helix_stdx::faccess::hardlink_count(&hardlink_path)? > 1);
+    assert!(stdx::faccess::hardlink_count(&hardlink_path)? > 1);
     assert!(same_file::is_same_file(file.path(), &hardlink_path)?);
 
     Ok(())

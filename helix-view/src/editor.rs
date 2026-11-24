@@ -21,7 +21,7 @@ use helix_vcs::DiffProviderRegistry;
 
 use futures_util::stream::select_all::SelectAll;
 use futures_util::StreamExt;
-use helix_lsp::{Call, LanguageServerId};
+use lsp::{jsonrpc::Message, LanguageServer, LanguageServerId, LanguageServerRegistry};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use std::{
@@ -54,8 +54,7 @@ use helix_core::{
     Change, LineEnding, Position, Range, Selection, Uri, NATIVE_LINE_ENDING,
 };
 use helix_dap::{self as dap, registry::DebugAdapterId};
-use helix_lsp::lsp;
-use helix_stdx::path::canonicalize;
+use stdx::path::canonicalize;
 
 use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -574,7 +573,7 @@ pub fn get_terminal_provider() -> Option<TerminalConfig> {
 
 #[cfg(not(any(windows, target_arch = "wasm32")))]
 pub fn get_terminal_provider() -> Option<TerminalConfig> {
-    use helix_stdx::env::{binary_exists, env_var_is_set};
+    use stdx::env::{binary_exists, env_var_is_set};
 
     if env_var_is_set("TMUX") && binary_exists("tmux") {
         return Some(TerminalConfig {
@@ -1244,7 +1243,7 @@ pub struct Breakpoint {
 
 use futures_util::stream::{Flatten, Once};
 
-type Diagnostics = BTreeMap<Uri, Vec<(lsp::Diagnostic, DiagnosticProvider)>>;
+type Diagnostics = BTreeMap<Uri, Vec<(lsp::types::Diagnostic, DiagnosticProvider)>>;
 
 pub struct Editor {
     /// Current editing mode.
@@ -1264,7 +1263,7 @@ pub struct Editor {
     pub registers: Registers,
     pub macro_recording: Option<(char, Vec<KeyEvent>)>,
     pub macro_replaying: Vec<char>,
-    pub language_servers: helix_lsp::Registry,
+    pub language_servers: LanguageServerRegistry,
     pub diagnostics: Diagnostics,
     pub diff_providers: DiffProviderRegistry,
 
@@ -1327,7 +1326,7 @@ pub type Motion = Box<dyn Fn(&mut Editor)>;
 pub enum EditorEvent {
     DocumentSaved(DocumentSavedEventResult),
     ConfigEvent(ConfigEvent),
-    LanguageServerMessage((LanguageServerId, Call)),
+    LanguageServerMessage((LanguageServerId, Message)),
     DebuggerEvent((DebugAdapterId, dap::Payload)),
     IdleTimer,
     Redraw,
@@ -1394,7 +1393,7 @@ impl Editor {
         handlers: Handlers,
         workspace_trust: WorkspaceTrust,
     ) -> Self {
-        let language_servers = helix_lsp::Registry::new(syn_loader.clone());
+        let language_servers = LanguageServerRegistry::new(syn_loader.clone());
         let conf = config.load();
         let auto_pairs = (&conf.auto_pairs).into();
 
@@ -1593,10 +1592,10 @@ impl Editor {
     pub fn language_server_by_id(
         &self,
         language_server_id: LanguageServerId,
-    ) -> Option<&helix_lsp::Client> {
+    ) -> Option<Arc<LanguageServer>> {
         self.language_servers
             .get_by_id(language_server_id)
-            .map(|client| &**client)
+            .map(|client| client.clone())
     }
 
     /// Refreshes the language server for a given document
@@ -1607,32 +1606,41 @@ impl Editor {
     /// moves/renames a path, invoking any event handlers (currently only lsp)
     /// and calling `set_doc_path` if the file is open in the editor
     pub fn move_path(&mut self, old_path: &Path, new_path: &Path) -> io::Result<()> {
+        let editor = self;
+
         let new_path = canonicalize(new_path);
-        // sanity check
+
+        // Sanity check.
         if old_path == new_path {
             return Ok(());
         }
+
         let is_dir = old_path.is_dir();
-        let language_servers: Vec<_> = self
+
+        let language_servers: Vec<_> = editor
             .language_servers
             .iter_clients()
             .filter(|client| client.is_initialized())
             .cloned()
             .collect();
+
         for language_server in language_servers {
             let Some(request) = language_server.will_rename(old_path, &new_path, is_dir) else {
                 continue;
             };
+
             // This blocks the main tokio task, so run it outside the cooperative budget. Once the
             // budget is spent, the reply and the timeout would both stay pending forever.
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
+            let edit = match lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willRename response: {err:?}");
                     continue;
                 }
             };
-            if let Err(err) = self.apply_workspace_edit(language_server.offset_encoding(), &edit) {
+
+            if let Err(err) = editor.apply_workspace_edit(language_server.offset_encoding(), &edit)
+            {
                 log::error!("failed to apply workspace edit: {err:?}")
             }
         }
@@ -1641,24 +1649,30 @@ impl Editor {
             fs::rename(old_path, &new_path)?;
         }
 
-        if let Some(doc) = self.document_by_path(old_path) {
-            self.set_doc_path(doc.id(), &new_path);
+        if let Some(doc) = editor.document_by_path(old_path) {
+            editor.set_doc_path(doc.id(), &new_path);
         }
-        let is_dir = new_path.is_dir();
-        for ls in self.language_servers.iter_clients() {
+
+        for language_server in editor.language_servers.iter_clients() {
             // A new language server might have been started in `set_doc_path` and won't
             // be initialized yet. Skip the `did_rename` notification for this server.
-            if !ls.is_initialized() {
+            if !language_server.is_initialized() {
                 continue;
             }
-            ls.did_rename(old_path, &new_path, is_dir);
+
+            language_server.did_rename(old_path, &new_path, new_path.is_dir());
         }
-        self.language_servers
+
+        editor
+            .language_servers
             .file_event_handler
             .file_changed(old_path.to_owned());
-        self.language_servers
+
+        editor
+            .language_servers
             .file_event_handler
             .file_changed(new_path);
+
         Ok(())
     }
 
@@ -1674,7 +1688,7 @@ impl Editor {
             let Some(request) = language_server.will_create(&path, is_dir) else {
                 continue;
             };
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
+            let edit = match lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willCreate response: {err:?}");
@@ -1720,7 +1734,7 @@ impl Editor {
             let Some(request) = language_server.will_delete(&path, is_dir) else {
                 continue;
             };
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
+            let edit = match lsp::block_on(tokio::task::unconstrained(request)) {
                 Ok(edit) => edit.unwrap_or_default(),
                 Err(err) => {
                     log::error!("invalid willDelete response: {err:?}");
@@ -1817,9 +1831,9 @@ impl Editor {
             self.language_servers
                 .get(language, path, root_dirs, config.lsp.snippets)
                 .filter_map(|(lang, client)| match client {
-                    Ok(client) => Some((lang, client)),
+                    Ok(language_server) => Some((lang, language_server)),
                     Err(err) => {
-                        if let helix_lsp::Error::ExecutableNotFound(err) = err {
+                        if let lsp::Error::ExecutableNotFound(err) = err {
                             // Silence by default since some language servers might just not be installed
                             log::debug!(
                                 "Language server not found for `{}` {} {}", language.scope, lang, err,
@@ -2075,7 +2089,7 @@ impl Editor {
 
     // ??? possible use for integration tests
     pub fn open(&mut self, path: &Path, action: Action) -> Result<DocumentId, DocumentOpenError> {
-        let path = helix_stdx::path::canonicalize(path);
+        let path = stdx::path::canonicalize(path);
         let id = self.document_id_by_path(&path);
 
         let id = if let Some(id) = id {
@@ -2338,7 +2352,7 @@ impl Editor {
 
     /// Returns all supported diagnostics for the document
     pub fn doc_diagnostics<'a>(
-        language_servers: &'a helix_lsp::Registry,
+        language_servers: &'a LanguageServerRegistry,
         diagnostics: &'a Diagnostics,
         document: &Document,
     ) -> impl Iterator<Item = helix_core::Diagnostic> + 'a {
@@ -2348,10 +2362,10 @@ impl Editor {
     /// Returns all supported diagnostics for the document
     /// filtered by `filter` which is invocated with the raw `lsp::Diagnostic` and the language server id it came from
     pub fn doc_diagnostics_with_filter<'a>(
-        language_servers: &'a helix_lsp::Registry,
+        language_servers: &'a LanguageServerRegistry,
         diagnostics: &'a Diagnostics,
         document: &Document,
-        filter: impl Fn(&lsp::Diagnostic, &DiagnosticProvider) -> bool + 'a,
+        filter: impl Fn(&lsp::types::Diagnostic, &DiagnosticProvider) -> bool + 'a,
     ) -> impl Iterator<Item = helix_core::Diagnostic> + 'a {
         let text = document.text().clone();
         let language_config = document.language.clone();
@@ -2408,19 +2422,23 @@ impl Editor {
     /// Closes language servers with timeout. The default timeout is 10000 ms, use
     /// `timeout` parameter to override this.
     pub async fn close_language_servers(&self, timeout: Option<u64>) {
+        let editor = self;
+
+        // NOTE: This is non-blocking.
         // Remove all language servers from the file event handler.
-        // Note: this is non-blocking.
-        for client in self.language_servers.iter_clients() {
-            self.language_servers
+        for client in editor.language_servers.iter_clients() {
+            editor
+                .language_servers
                 .file_event_handler
                 .remove_client(client.id());
         }
 
         // Enqueue shutdown+exit for every server (non-blocking fire-and-forget).
-        for client in self.language_servers.iter_clients() {
+        for client in editor.language_servers.iter_clients() {
             client.force_shutdown();
         }
 
+        // TODO: Need to figure out if there is a real solution.
         // Wait until shutdown+exit have actually been written to each server's stdin
         // before the runtime (and the pipes) are torn down, so well-behaved servers
         // can act on `exit` before kill_on_drop reaps them. This waits only on our
@@ -2429,8 +2447,10 @@ impl Editor {
         // the quit.
         let cap = Duration::from_millis(timeout.unwrap_or(1000));
         let _ = tokio::time::timeout(cap, async {
-            for client in self.language_servers.iter_clients() {
-                client.wait_shutdown_flushed().await;
+            for language_server in self.language_servers.iter_clients() {
+                // TODO: This no longer waits, so should use some kind of sleep?
+                // language_server.wait_shutdown_flushed().await;
+                todo!()
             }
         })
         .await;
@@ -2549,8 +2569,9 @@ impl Editor {
     }
 
     pub fn set_cwd(&mut self, path: &Path) -> std::io::Result<()> {
-        self.last_cwd = helix_stdx::env::set_current_working_dir(path)?;
-        self.clear_doc_relative_paths();
+        let editor = self;
+        editor.last_cwd = stdx::env::set_current_working_dir(path)?;
+        editor.clear_doc_relative_paths();
         Ok(())
     }
 

@@ -6,12 +6,12 @@ pub(crate) mod typed;
 pub use dap::*;
 use futures_util::FutureExt;
 use helix_event::status;
-use helix_stdx::{
+use helix_vcs::{FileChange, Hunk};
+pub use lsp::*;
+use stdx::{
     path::{self, find_paths},
     rope::{self, RopeSliceExt},
 };
-use helix_vcs::{FileChange, Hunk};
-pub use lsp::*;
 pub use syntax::*;
 use tui::{
     text::{Span, Spans},
@@ -86,9 +86,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use helix_stdx::Url;
 use serde::de::{self, Deserialize, Deserializer};
 use std::sync::LazyLock;
+use stdx::Url;
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks, BinaryDetection, SearcherBuilder};
@@ -151,7 +151,7 @@ impl Context<'_> {
     #[inline]
     pub fn callback<T, F>(
         &mut self,
-        call: impl Future<Output = helix_lsp::Result<T>> + 'static + Send,
+        call: impl Future<Output = ::lsp::Result<T>> + 'static + Send,
         callback: F,
     ) where
         T: Send + 'static,
@@ -180,7 +180,7 @@ impl Context<'_> {
 
 #[inline]
 fn make_job_callback<T, F>(
-    call: impl Future<Output = helix_lsp::Result<T>> + 'static + Send,
+    call: impl Future<Output = ::lsp::Result<T>> + 'static + Send,
     callback: F,
 ) -> std::pin::Pin<Box<impl Future<Output = Result<Callback, anyhow::Error>>>>
 where
@@ -1364,8 +1364,7 @@ fn selection_overlaps_document_link(
 fn resolve_document_link_request(
     editor: &Editor,
     link: &helix_view::document::DocumentLink,
-) -> Option<impl Future<Output = helix_lsp::Result<helix_lsp::lsp::DocumentLink>> + Send + 'static>
-{
+) -> Option<impl Future<Output = ::lsp::Result<::lsp::types::DocumentLink>> + Send + 'static> {
     let language_server = editor.language_server_by_id(link.language_server_id)?;
     let supports_resolve = language_server
         .capabilities()
@@ -2584,7 +2583,7 @@ fn global_search(cx: &mut Context) {
     impl FileResult<'_> {
         fn new(path: &Path, line_start: usize, line_end: usize) -> Self {
             Self {
-                path: helix_stdx::path::get_relative_path(path.to_path_buf()),
+                path: stdx::path::get_relative_path(path.to_path_buf()),
                 line_start,
                 line_end,
             }
@@ -2621,7 +2620,7 @@ fn global_search(cx: &mut Context) {
             return async { Ok(()) }.boxed();
         }
 
-        let search_root = helix_stdx::env::current_working_dir();
+        let search_root = stdx::env::current_working_dir();
         if !search_root.exists() {
             return async { Err(anyhow::anyhow!("Current working directory does not exist")) }
                 .boxed();
@@ -3195,7 +3194,7 @@ fn file_picker_in_current_buffer_directory(cx: &mut Context) {
     let path = match doc_dir {
         Some(path) => path,
         None => {
-            let cwd = helix_stdx::env::current_working_dir();
+            let cwd = stdx::env::current_working_dir();
             if !cwd.exists() {
                 cx.editor.set_error(
                     "Current buffer has no parent and current working directory does not exist",
@@ -3214,7 +3213,7 @@ fn file_picker_in_current_buffer_directory(cx: &mut Context) {
 }
 
 fn file_picker_in_current_directory(cx: &mut Context) {
-    let cwd = helix_stdx::env::current_working_dir();
+    let cwd = stdx::env::current_working_dir();
     if !cwd.exists() {
         cx.editor
             .set_error("Current working directory does not exist");
@@ -3244,7 +3243,7 @@ fn file_explorer_in_current_buffer_directory(cx: &mut Context) {
     let path = match doc_dir {
         Some(path) => path,
         None => {
-            let cwd = helix_stdx::env::current_working_dir();
+            let cwd = stdx::env::current_working_dir();
             if !cwd.exists() {
                 cx.editor.set_error(
                     "Current buffer has no parent and current working directory does not exist",
@@ -3264,7 +3263,7 @@ fn file_explorer_in_current_buffer_directory(cx: &mut Context) {
 }
 
 fn file_explorer_in_current_directory(cx: &mut Context) {
-    let cwd = helix_stdx::env::current_working_dir();
+    let cwd = stdx::env::current_working_dir();
     if !cwd.exists() {
         cx.editor
             .set_error("Current working directory does not exist");
@@ -3334,7 +3333,7 @@ fn buffer_picker(cx: &mut Context) {
         path: doc
             .path()
             .map(ToOwned::to_owned)
-            .map(helix_stdx::path::get_relative_path),
+            .map(stdx::path::get_relative_path),
         is_modified: doc.is_modified(),
         is_current: doc.id() == current,
         focused_at: doc.focused_at,
@@ -3428,7 +3427,7 @@ fn jumplist_picker(cx: &mut Context) {
             path: doc
                 .path()
                 .map(ToOwned::to_owned)
-                .map(helix_stdx::path::get_relative_path),
+                .map(stdx::path::get_relative_path),
             selection,
             line_start,
             text: contents,
@@ -3492,7 +3491,7 @@ fn changed_file_picker(cx: &mut Context) {
         style_renamed: Style,
     }
 
-    let cwd = helix_stdx::env::current_working_dir();
+    let cwd = stdx::env::current_working_dir();
     if !cwd.exists() {
         cx.editor
             .set_error("Current working directory does not exist");
@@ -5251,8 +5250,6 @@ fn unindent(cx: &mut Context) {
 }
 
 fn format_selections(cx: &mut Context) {
-    use helix_lsp::{lsp, util::range_to_lsp_range};
-
     let (view, doc) = current!(cx.editor);
     let view_id = view.id;
 
@@ -5269,12 +5266,13 @@ fn format_selections(cx: &mut Context) {
     // maybe such that LanguageServerFeature::Format contains it as well
     let Some(language_server) = doc
         .language_servers_with_feature(LanguageServerFeature::Format)
-        .find(|ls| {
+        .find(|language_server| {
             matches!(
-                ls.capabilities().document_range_formatting_provider,
-                Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_))
-            )
-        })
+                language_server
+                    .capabilities()
+                    .document_range_formatting_provider,
+                    Some(::lsp::types::DocumentRangeFormattingProvider::Bool(true) | ::lsp::types::DocumentRangeFormattingProvider::DocumentRangeFormattingOptions(_))
+        )})
     else {
         cx.editor
             .set_error("No configured language server supports range formatting");
@@ -5282,10 +5280,10 @@ fn format_selections(cx: &mut Context) {
     };
 
     let offset_encoding = language_server.offset_encoding();
-    let ranges: Vec<lsp::Range> = doc
+    let ranges: Vec<::lsp::types::Range> = doc
         .selection(view_id)
         .iter()
-        .map(|range| range_to_lsp_range(doc.text(), *range, offset_encoding))
+        .map(|range| ::lsp::util::range_to_lsp_range(doc.text(), *range, offset_encoding))
         .collect();
 
     // TODO: handle fails
@@ -5297,7 +5295,7 @@ fn format_selections(cx: &mut Context) {
         .text_document_range_formatting(
             doc.identifier(),
             range,
-            lsp::FormattingOptions {
+            ::lsp::types::FormattingOptions {
                 tab_size: doc.tab_width() as u32,
                 insert_spaces: matches!(doc.indent_style, IndentStyle::Spaces(_)),
                 ..Default::default()
@@ -5314,19 +5312,25 @@ fn format_selections(cx: &mut Context) {
         match future.await {
             Ok(Some(res)) => {
                 let transaction =
-                    helix_lsp::util::generate_transaction_from_edits(&text, res, offset_encoding);
+                    ::lsp::util::generate_transaction_from_edits(&text, res, offset_encoding);
+
                 job::dispatch(move |editor, _compositor| {
                     if !editor.tree.contains(view_id) {
                         return;
                     }
+
                     let view = editor.tree.get_mut(view_id);
+
                     let Some(doc) = editor.documents.get_mut(&doc_id) else {
                         return;
                     };
-                    // Updating a desynced document causes problems with applying the transaction
+
+                    // Updating a de-synced document causes problems
+                    // with applying the transaction.
                     if doc.version() != doc_version {
                         return;
                     }
+
                     doc.apply(&transaction, view_id);
                     doc.append_changes_to_history(view);
                 })
@@ -6607,7 +6611,7 @@ fn shell_keep_pipe(cx: &mut Context) {
 }
 
 fn shell_impl(shell: &[String], cmd: &str, input: Option<Rope>) -> anyhow::Result<Tendril> {
-    tokio::task::block_in_place(|| helix_lsp::block_on(shell_impl_async(shell, cmd, input)))
+    tokio::task::block_in_place(|| ::lsp::block_on(shell_impl_async(shell, cmd, input)))
 }
 
 async fn shell_impl_async(

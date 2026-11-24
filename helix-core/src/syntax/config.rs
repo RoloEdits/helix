@@ -443,7 +443,7 @@ pub struct LanguageServerConfiguration {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub environment: HashMap<String, String>,
     #[serde(default, skip_serializing, deserialize_with = "deserialize_lsp_config")]
-    pub config: Option<serde_json::Value>,
+    pub config: Option<sonic_rs::Value>,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
     #[serde(default)]
@@ -619,7 +619,7 @@ where
         .transpose()
 }
 
-fn deserialize_lsp_config<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+fn deserialize_lsp_config<'de, D>(deserializer: D) -> Result<Option<sonic_rs::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

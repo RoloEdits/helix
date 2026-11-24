@@ -1,273 +1,364 @@
+use std::{
+    convert::TryFrom,
+    fmt::{self, Display, Formatter},
+};
+
 use super::*;
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 pub trait Request {
     type Params: DeserializeOwned + Serialize + Send + Sync + 'static;
     type Result: DeserializeOwned + Serialize + Send + Sync + 'static;
-    const METHOD: &'static str;
+    const METHOD: RequestMethod;
+    const MESSAGE_DIRECTION: MessageDirection;
 }
 
-#[macro_export]
-macro_rules! lsp_request {
-    ("initialize") => {
-        $crate::request::Initialize
-    };
-    ("shutdown") => {
-        $crate::request::Shutdown
-    };
+pub trait RequestWithPartialResults: Request {
+    type PartialResult: DeserializeOwned + Serialize + Send + Sync + 'static;
+}
 
-    ("window/showMessageRequest") => {
-        $crate::request::ShowMessageRequest
-    };
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "&str")]
+pub enum RequestMethod {
+    TextDocumentImplementation,
+    TextDocumentTypeDefinition,
+    WorkspaceWorkspaceFolders,
+    WorkspaceConfiguration,
+    TextDocumentDocumentColor,
+    TextDocumentColorPresentation,
+    TextDocumentFoldingRange,
+    WorkspaceFoldingRangeRefresh,
+    TextDocumentDeclaration,
+    TextDocumentSelectionRange,
+    WindowWorkDoneProgressCreate,
+    TextDocumentPrepareCallHierarchy,
+    CallHierarchyIncomingCalls,
+    CallHierarchyOutgoingCalls,
+    TextDocumentSemanticTokensFull,
+    TextDocumentSemanticTokensFullDelta,
+    TextDocumentSemanticTokensRange,
+    WorkspaceSemanticTokensRefresh,
+    WindowShowDocument,
+    TextDocumentLinkedEditingRange,
+    WorkspaceWillCreateFiles,
+    WorkspaceWillRenameFiles,
+    WorkspaceWillDeleteFiles,
+    TextDocumentMoniker,
+    TextDocumentPrepareTypeHierarchy,
+    TypeHierarchySupertypes,
+    TypeHierarchySubtypes,
+    TextDocumentInlineValue,
+    WorkspaceInlineValueRefresh,
+    TextDocumentInlayHint,
+    InlayHintResolve,
+    WorkspaceInlayHintRefresh,
+    TextDocumentDiagnostic,
+    WorkspaceDiagnostic,
+    WorkspaceDiagnosticRefresh,
+    TextDocumentInlineCompletion,
+    WorkspaceTextDocumentContent,
+    WorkspaceTextDocumentContentRefresh,
+    ClientRegisterCapability,
+    ClientUnregisterCapability,
+    Initialize,
+    Shutdown,
+    WindowShowMessageRequest,
+    TextDocumentWillSaveWaitUntil,
+    TextDocumentCompletion,
+    CompletionItemResolve,
+    TextDocumentHover,
+    TextDocumentSignatureHelp,
+    TextDocumentDefinition,
+    TextDocumentReferences,
+    TextDocumentDocumentHighlight,
+    TextDocumentDocumentSymbol,
+    TextDocumentCodeAction,
+    CodeActionResolve,
+    WorkspaceSymbol,
+    WorkspaceSymbolResolve,
+    TextDocumentCodeLens,
+    CodeLensResolve,
+    WorkspaceCodeLensRefresh,
+    TextDocumentDocumentLink,
+    DocumentLinkResolve,
+    TextDocumentFormatting,
+    TextDocumentRangeFormatting,
+    TextDocumentRangesFormatting,
+    TextDocumentOnTypeFormatting,
+    TextDocumentRename,
+    TextDocumentPrepareRename,
+    WorkspaceExecuteCommand,
+    WorkspaceApplyEdit,
+}
 
-    ("client/registerCapability") => {
-        $crate::request::RegisterCapability
-    };
-    ("client/unregisterCapability") => {
-        $crate::request::UnregisterCapability
-    };
+impl RequestMethod {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::TextDocumentImplementation => "textDocument/implementation",
+            Self::TextDocumentTypeDefinition => "textDocument/typeDefinition",
+            Self::WorkspaceWorkspaceFolders => "workspace/workspaceFolders",
+            Self::WorkspaceConfiguration => "workspace/configuration",
+            Self::TextDocumentDocumentColor => "textDocument/documentColor",
+            Self::TextDocumentColorPresentation => "textDocument/colorPresentation",
+            Self::TextDocumentFoldingRange => "textDocument/foldingRange",
+            Self::WorkspaceFoldingRangeRefresh => "workspace/foldingRange/refresh",
+            Self::TextDocumentDeclaration => "textDocument/declaration",
+            Self::TextDocumentSelectionRange => "textDocument/selectionRange",
+            Self::WindowWorkDoneProgressCreate => "window/workDoneProgress/create",
+            Self::TextDocumentPrepareCallHierarchy => "textDocument/prepareCallHierarchy",
+            Self::CallHierarchyIncomingCalls => "callHierarchy/incomingCalls",
+            Self::CallHierarchyOutgoingCalls => "callHierarchy/outgoingCalls",
+            Self::TextDocumentSemanticTokensFull => "textDocument/semanticTokens/full",
+            Self::TextDocumentSemanticTokensFullDelta => "textDocument/semanticTokens/full/delta",
+            Self::TextDocumentSemanticTokensRange => "textDocument/semanticTokens/range",
+            Self::WorkspaceSemanticTokensRefresh => "workspace/semanticTokens/refresh",
+            Self::WindowShowDocument => "window/showDocument",
+            Self::TextDocumentLinkedEditingRange => "textDocument/linkedEditingRange",
+            Self::WorkspaceWillCreateFiles => "workspace/willCreateFiles",
+            Self::WorkspaceWillRenameFiles => "workspace/willRenameFiles",
+            Self::WorkspaceWillDeleteFiles => "workspace/willDeleteFiles",
+            Self::TextDocumentMoniker => "textDocument/moniker",
+            Self::TextDocumentPrepareTypeHierarchy => "textDocument/prepareTypeHierarchy",
+            Self::TypeHierarchySupertypes => "typeHierarchy/supertypes",
+            Self::TypeHierarchySubtypes => "typeHierarchy/subtypes",
+            Self::TextDocumentInlineValue => "textDocument/inlineValue",
+            Self::WorkspaceInlineValueRefresh => "workspace/inlineValue/refresh",
+            Self::TextDocumentInlayHint => "textDocument/inlayHint",
+            Self::InlayHintResolve => "inlayHint/resolve",
+            Self::WorkspaceInlayHintRefresh => "workspace/inlayHint/refresh",
+            Self::TextDocumentDiagnostic => "textDocument/diagnostic",
+            Self::WorkspaceDiagnostic => "workspace/diagnostic",
+            Self::WorkspaceDiagnosticRefresh => "workspace/diagnostic/refresh",
+            Self::TextDocumentInlineCompletion => "textDocument/inlineCompletion",
+            Self::WorkspaceTextDocumentContent => "workspace/textDocumentContent",
+            Self::WorkspaceTextDocumentContentRefresh => "workspace/textDocumentContent/refresh",
+            Self::ClientRegisterCapability => "client/registerCapability",
+            Self::ClientUnregisterCapability => "client/unregisterCapability",
+            Self::Initialize => "initialize",
+            Self::Shutdown => "shutdown",
+            Self::WindowShowMessageRequest => "window/showMessageRequest",
+            Self::TextDocumentWillSaveWaitUntil => "textDocument/willSaveWaitUntil",
+            Self::TextDocumentCompletion => "textDocument/completion",
+            Self::CompletionItemResolve => "completionItem/resolve",
+            Self::TextDocumentHover => "textDocument/hover",
+            Self::TextDocumentSignatureHelp => "textDocument/signatureHelp",
+            Self::TextDocumentDefinition => "textDocument/definition",
+            Self::TextDocumentReferences => "textDocument/references",
+            Self::TextDocumentDocumentHighlight => "textDocument/documentHighlight",
+            Self::TextDocumentDocumentSymbol => "textDocument/documentSymbol",
+            Self::TextDocumentCodeAction => "textDocument/codeAction",
+            Self::CodeActionResolve => "codeAction/resolve",
+            Self::WorkspaceSymbol => "workspace/symbol",
+            Self::WorkspaceSymbolResolve => "workspaceSymbol/resolve",
+            Self::TextDocumentCodeLens => "textDocument/codeLens",
+            Self::CodeLensResolve => "codeLens/resolve",
+            Self::WorkspaceCodeLensRefresh => "workspace/codeLens/refresh",
+            Self::TextDocumentDocumentLink => "textDocument/documentLink",
+            Self::DocumentLinkResolve => "documentLink/resolve",
+            Self::TextDocumentFormatting => "textDocument/formatting",
+            Self::TextDocumentRangeFormatting => "textDocument/rangeFormatting",
+            Self::TextDocumentRangesFormatting => "textDocument/rangesFormatting",
+            Self::TextDocumentOnTypeFormatting => "textDocument/onTypeFormatting",
+            Self::TextDocumentRename => "textDocument/rename",
+            Self::TextDocumentPrepareRename => "textDocument/prepareRename",
+            Self::WorkspaceExecuteCommand => "workspace/executeCommand",
+            Self::WorkspaceApplyEdit => "workspace/applyEdit",
+        }
+    }
+}
 
-    ("workspace/symbol") => {
-        $crate::request::WorkspaceSymbolRequest
-    };
-    ("workspaceSymbol/resolve") => {
-        $crate::request::WorkspaceSymbolResolve
-    };
-    ("workspace/executeCommand") => {
-        $crate::request::ExecuteCommand
-    };
+impl<'method> TryFrom<&'method str> for RequestMethod {
+    type Error = NonStandardMethod<'method>;
 
-    ("textDocument/willSaveWaitUntil") => {
-        $crate::request::WillSaveWaitUntil
-    };
+    /// Creates a new [`RequestMethod`] from a `&str`.
+    ///
+    /// # Errors
+    ///
+    /// If a method is not part of the standard specification, it will return
+    /// [`NonStandardMethod`].
+    #[inline]
+    fn try_from(method: &'method str) -> Result<Self, Self::Error> {
+        let method = match method {
+            "textDocument/implementation" => Self::TextDocumentImplementation,
+            "textDocument/typeDefinition" => Self::TextDocumentTypeDefinition,
+            "workspace/workspaceFolders" => Self::WorkspaceWorkspaceFolders,
+            "workspace/configuration" => Self::WorkspaceConfiguration,
+            "textDocument/documentColor" => Self::TextDocumentDocumentColor,
+            "textDocument/colorPresentation" => Self::TextDocumentColorPresentation,
+            "textDocument/foldingRange" => Self::TextDocumentFoldingRange,
+            "workspace/foldingRange/refresh" => Self::WorkspaceFoldingRangeRefresh,
+            "textDocument/declaration" => Self::TextDocumentDeclaration,
+            "textDocument/selectionRange" => Self::TextDocumentSelectionRange,
+            "window/workDoneProgress/create" => Self::WindowWorkDoneProgressCreate,
+            "textDocument/prepareCallHierarchy" => Self::TextDocumentPrepareCallHierarchy,
+            "callHierarchy/incomingCalls" => Self::CallHierarchyIncomingCalls,
+            "callHierarchy/outgoingCalls" => Self::CallHierarchyOutgoingCalls,
+            "textDocument/semanticTokens/full" => Self::TextDocumentSemanticTokensFull,
+            "textDocument/semanticTokens/full/delta" => Self::TextDocumentSemanticTokensFullDelta,
+            "textDocument/semanticTokens/range" => Self::TextDocumentSemanticTokensRange,
+            "workspace/semanticTokens/refresh" => Self::WorkspaceSemanticTokensRefresh,
+            "window/showDocument" => Self::WindowShowDocument,
+            "textDocument/linkedEditingRange" => Self::TextDocumentLinkedEditingRange,
+            "workspace/willCreateFiles" => Self::WorkspaceWillCreateFiles,
+            "workspace/willRenameFiles" => Self::WorkspaceWillRenameFiles,
+            "workspace/willDeleteFiles" => Self::WorkspaceWillDeleteFiles,
+            "textDocument/moniker" => Self::TextDocumentMoniker,
+            "textDocument/prepareTypeHierarchy" => Self::TextDocumentPrepareTypeHierarchy,
+            "typeHierarchy/supertypes" => Self::TypeHierarchySupertypes,
+            "typeHierarchy/subtypes" => Self::TypeHierarchySubtypes,
+            "textDocument/inlineValue" => Self::TextDocumentInlineValue,
+            "workspace/inlineValue/refresh" => Self::WorkspaceInlineValueRefresh,
+            "textDocument/inlayHint" => Self::TextDocumentInlayHint,
+            "inlayHint/resolve" => Self::InlayHintResolve,
+            "workspace/inlayHint/refresh" => Self::WorkspaceInlayHintRefresh,
+            "textDocument/diagnostic" => Self::TextDocumentDiagnostic,
+            "workspace/diagnostic" => Self::WorkspaceDiagnostic,
+            "workspace/diagnostic/refresh" => Self::WorkspaceDiagnosticRefresh,
+            "textDocument/inlineCompletion" => Self::TextDocumentInlineCompletion,
+            "workspace/textDocumentContent" => Self::WorkspaceTextDocumentContent,
+            "workspace/textDocumentContent/refresh" => Self::WorkspaceTextDocumentContentRefresh,
+            "client/registerCapability" => Self::ClientRegisterCapability,
+            "client/unregisterCapability" => Self::ClientUnregisterCapability,
+            "initialize" => Self::Initialize,
+            "shutdown" => Self::Shutdown,
+            "window/showMessageRequest" => Self::WindowShowMessageRequest,
+            "textDocument/willSaveWaitUntil" => Self::TextDocumentWillSaveWaitUntil,
+            "textDocument/completion" => Self::TextDocumentCompletion,
+            "completionItem/resolve" => Self::CompletionItemResolve,
+            "textDocument/hover" => Self::TextDocumentHover,
+            "textDocument/signatureHelp" => Self::TextDocumentSignatureHelp,
+            "textDocument/definition" => Self::TextDocumentDefinition,
+            "textDocument/references" => Self::TextDocumentReferences,
+            "textDocument/documentHighlight" => Self::TextDocumentDocumentHighlight,
+            "textDocument/documentSymbol" => Self::TextDocumentDocumentSymbol,
+            "textDocument/codeAction" => Self::TextDocumentCodeAction,
+            "codeAction/resolve" => Self::CodeActionResolve,
+            "workspace/symbol" => Self::WorkspaceSymbol,
+            "workspaceSymbol/resolve" => Self::WorkspaceSymbolResolve,
+            "textDocument/codeLens" => Self::TextDocumentCodeLens,
+            "codeLens/resolve" => Self::CodeLensResolve,
+            "workspace/codeLens/refresh" => Self::WorkspaceCodeLensRefresh,
+            "textDocument/documentLink" => Self::TextDocumentDocumentLink,
+            "documentLink/resolve" => Self::DocumentLinkResolve,
+            "textDocument/formatting" => Self::TextDocumentFormatting,
+            "textDocument/rangeFormatting" => Self::TextDocumentRangeFormatting,
+            "textDocument/rangesFormatting" => Self::TextDocumentRangesFormatting,
+            "textDocument/onTypeFormatting" => Self::TextDocumentOnTypeFormatting,
+            "textDocument/rename" => Self::TextDocumentRename,
+            "textDocument/prepareRename" => Self::TextDocumentPrepareRename,
+            "workspace/executeCommand" => Self::WorkspaceExecuteCommand,
+            "workspace/applyEdit" => Self::WorkspaceApplyEdit,
+            _ => {
+                std::hint::cold_path();
+                return Err(NonStandardMethod(method));
+            }
+        };
 
-    ("textDocument/completion") => {
-        $crate::request::Completion
-    };
-    ("completionItem/resolve") => {
-        $crate::request::ResolveCompletionItem
-    };
-    ("textDocument/hover") => {
-        $crate::request::HoverRequest
-    };
-    ("textDocument/signatureHelp") => {
-        $crate::request::SignatureHelpRequest
-    };
-    ("textDocument/declaration") => {
-        $crate::request::GotoDeclaration
-    };
-    ("textDocument/definition") => {
-        $crate::request::GotoDefinition
-    };
-    ("textDocument/references") => {
-        $crate::request::References
-    };
-    ("textDocument/documentHighlight") => {
-        $crate::request::DocumentHighlightRequest
-    };
-    ("textDocument/documentSymbol") => {
-        $crate::request::DocumentSymbolRequest
-    };
-    ("textDocument/codeAction") => {
-        $crate::request::CodeActionRequest
-    };
-    ("textDocument/codeLens") => {
-        $crate::request::CodeLensRequest
-    };
-    ("codeLens/resolve") => {
-        $crate::request::CodeLensResolve
-    };
-    ("textDocument/documentLink") => {
-        $crate::request::DocumentLinkRequest
-    };
-    ("documentLink/resolve") => {
-        $crate::request::DocumentLinkResolve
-    };
-    ("workspace/applyEdit") => {
-        $crate::request::ApplyWorkspaceEdit
-    };
-    ("textDocument/rangeFormatting") => {
-        $crate::request::RangeFormatting
-    };
-    ("textDocument/onTypeFormatting") => {
-        $crate::request::OnTypeFormatting
-    };
-    ("textDocument/formatting") => {
-        $crate::request::Formatting
-    };
-    ("textDocument/rename") => {
-        $crate::request::Rename
-    };
-    ("textDocument/documentColor") => {
-        $crate::request::DocumentColor
-    };
-    ("textDocument/colorPresentation") => {
-        $crate::request::ColorPresentationRequest
-    };
-    ("textDocument/foldingRange") => {
-        $crate::request::FoldingRangeRequest
-    };
-    ("textDocument/prepareRename") => {
-        $crate::request::PrepareRenameRequest
-    };
-    ("textDocument/implementation") => {
-        $crate::request::GotoImplementation
-    };
-    ("textDocument/typeDefinition") => {
-        $crate::request::GotoTypeDefinition
-    };
-    ("textDocument/selectionRange") => {
-        $crate::request::SelectionRangeRequest
-    };
-    ("workspace/workspaceFolders") => {
-        $crate::request::WorkspaceFoldersRequest
-    };
-    ("workspace/configuration") => {
-        $crate::request::WorkspaceConfiguration
-    };
-    ("window/workDoneProgress/create") => {
-        $crate::request::WorkDoneProgressCreate
-    };
-    ("callHierarchy/incomingCalls") => {
-        $crate::request::CallHierarchyIncomingCalls
-    };
-    ("callHierarchy/outgoingCalls") => {
-        $crate::request::CallHierarchyOutgoingCalls
-    };
-    ("textDocument/moniker") => {
-        $crate::request::MonikerRequest
-    };
-    ("textDocument/linkedEditingRange") => {
-        $crate::request::LinkedEditingRange
-    };
-    ("textDocument/prepareCallHierarchy") => {
-        $crate::request::CallHierarchyPrepare
-    };
-    ("textDocument/prepareTypeHierarchy") => {
-        $crate::request::TypeHierarchyPrepare
-    };
-    ("textDocument/semanticTokens/full") => {
-        $crate::request::SemanticTokensFullRequest
-    };
-    ("textDocument/semanticTokens/full/delta") => {
-        $crate::request::SemanticTokensFullDeltaRequest
-    };
-    ("textDocument/semanticTokens/range") => {
-        $crate::request::SemanticTokensRangeRequest
-    };
-    ("textDocument/inlayHint") => {
-        $crate::request::InlayHintRequest
-    };
-    ("textDocument/inlineValue") => {
-        $crate::request::InlineValueRequest
-    };
-    ("textDocument/diagnostic") => {
-        $crate::request::DocumentDiagnosticRequest
-    };
-    ("workspace/diagnostic") => {
-        $crate::request::WorkspaceDiagnosticRequest
-    };
-    ("workspace/diagnostic/refresh") => {
-        $crate::request::WorkspaceDiagnosticRefresh
-    };
-    ("typeHierarchy/supertypes") => {
-        $crate::request::TypeHierarchySupertypes
-    };
-    ("typeHierarchy/subtypes") => {
-        $crate::request::TypeHierarchySubtypes
-    };
-    ("workspace/willCreateFiles") => {
-        $crate::request::WillCreateFiles
-    };
-    ("workspace/willRenameFiles") => {
-        $crate::request::WillRenameFiles
-    };
-    ("workspace/willDeleteFiles") => {
-        $crate::request::WillDeleteFiles
-    };
-    ("workspace/semanticTokens/refresh") => {
-        $crate::request::SemanticTokensRefresh
-    };
-    ("workspace/codeLens/refresh") => {
-        $crate::request::CodeLensRefresh
-    };
-    ("workspace/inlayHint/refresh") => {
-        $crate::request::InlayHintRefreshRequest
-    };
-    ("workspace/inlineValue/refresh") => {
-        $crate::request::InlineValueRefreshRequest
-    };
-    ("codeAction/resolve") => {
-        $crate::request::CodeActionResolveRequest
-    };
-    ("inlayHint/resolve") => {
-        $crate::request::InlayHintResolveRequest
-    };
-    ("window/showDocument") => {
-        $crate::request::ShowDocument
-    };
+        Ok(method)
+    }
+}
+
+impl From<RequestMethod> for String {
+    #[inline]
+    fn from(method: RequestMethod) -> Self {
+        method.as_str().to_owned()
+    }
+}
+
+impl Display for RequestMethod {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let method = self.as_str();
+        write!(f, "{method}")
+    }
 }
 
 /// The initialize request is sent as the first request from the client to the server.
 /// If the server receives request or notification before the `initialize` request it should act as follows:
-///
-/// * for a request the respond should be errored with `code: -32001`. The message can be picked by the server.
-/// * notifications should be dropped.
+/// - for a request the respond should be errored with `code: -32001`. The message can be picked by the server.
+/// - notifications should be dropped.
 #[derive(Debug)]
-pub enum Initialize {}
+pub enum InitializeRequest {}
 
-impl Request for Initialize {
+impl Request for InitializeRequest {
+    const METHOD: RequestMethod = RequestMethod::Initialize;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InitializeParams;
     type Result = InitializeResult;
-    const METHOD: &'static str = "initialize";
 }
 
-/// The shutdown request is sent from the client to the server. It asks the server to shut down,
-/// but to not exit (otherwise the response might not be delivered correctly to the client).
+/// The shutdown request is sent from the client to the server.
+///
+/// It asks the server to shut down, but to not exit (otherwise the response
+/// might not be delivered correctly to the client).
+///
 /// There is a separate exit notification that asks the server to exit.
 #[derive(Debug)]
-pub enum Shutdown {}
+pub enum ShutdownRequest {}
 
-impl Request for Shutdown {
-    type Params = ();
-    type Result = ();
-    const METHOD: &'static str = "shutdown";
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownParams(pub ());
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownResult(pub ());
+
+impl Request for ShutdownRequest {
+    const METHOD: RequestMethod = RequestMethod::Shutdown;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+    type Params = ShutdownParams;
+    type Result = ShutdownResult;
 }
 
 /// The show message request is sent from a server to a client to ask the client to display a particular message
-/// in the user interface. In addition to the show message notification the request allows to pass actions and to
+/// in the user interface.
+///
+/// In addition to the show message notification the request allows to pass actions and to
 /// wait for an answer from the client.
 #[derive(Debug)]
 pub enum ShowMessageRequest {}
 
 impl Request for ShowMessageRequest {
+    const METHOD: RequestMethod = RequestMethod::WindowShowMessageRequest;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ShowMessageRequestParams;
     type Result = Option<MessageActionItem>;
-    const METHOD: &'static str = "window/showMessageRequest";
 }
 
 /// The client/registerCapability request is sent from the server to the client to register for a new capability
-/// on the client side. Not all clients need to support dynamic capability registration. A client opts in via the
-/// ClientCapabilities.GenericCapability property.
+/// on the client side.
+///
+/// Not all clients need to support dynamic capability registration. A client opts in via the
+/// `ClientCapabilities`.
+///
+/// `GenericCapability` property.
 #[derive(Debug)]
-pub enum RegisterCapability {}
+pub enum RegisterCapabilityRequest {}
 
-impl Request for RegisterCapability {
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RegisterCapabilityResult(());
+
+impl Request for RegisterCapabilityRequest {
+    const METHOD: RequestMethod = RequestMethod::ClientRegisterCapability;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = RegistrationParams;
-    type Result = ();
-    const METHOD: &'static str = "client/registerCapability";
+    type Result = RegisterCapabilityResult;
 }
 
 /// The client/unregisterCapability request is sent from the server to the client to unregister a
 /// previously register capability.
 #[derive(Debug)]
-pub enum UnregisterCapability {}
+pub enum UnregisterCapabilityRequest {}
 
-impl Request for UnregisterCapability {
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct UnregisterCapabilityResult(());
+
+impl Request for UnregisterCapabilityRequest {
+    const METHOD: RequestMethod = RequestMethod::ClientUnregisterCapability;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = UnregistrationParams;
-    type Result = ();
-    const METHOD: &'static str = "client/unregisterCapability";
+    type Result = UnregisterCapabilityResult;
 }
 
 /// The Completion request is sent from the client to the server to compute completion items at a given cursor position.
@@ -281,22 +372,28 @@ impl Request for UnregisterCapability {
 /// However, properties that are needed for the initial sorting and filtering, like sortText, filterText, insertText,
 /// and textEdit must be provided in the textDocument/completion request and must not be changed during resolve.
 #[derive(Debug)]
-pub enum Completion {}
+pub enum CompletionRequest {}
 
-impl Request for Completion {
+impl Request for CompletionRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentCompletion;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CompletionParams;
     type Result = Option<CompletionResponse>;
-    const METHOD: &'static str = "textDocument/completion";
+}
+
+impl RequestWithPartialResults for CompletionRequest {
+    type PartialResult = Vec<CompletionItem>;
 }
 
 /// The request is sent from the client to the server to resolve additional information for a given completion item.
 #[derive(Debug)]
-pub enum ResolveCompletionItem {}
+pub enum ResolveCompletionItemRequest {}
 
-impl Request for ResolveCompletionItem {
+impl Request for ResolveCompletionItemRequest {
+    const METHOD: RequestMethod = RequestMethod::CompletionItemResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CompletionItem;
     type Result = CompletionItem;
-    const METHOD: &'static str = "completionItem/resolve";
 }
 
 /// The hover request is sent from the client to the server to request hover information at a given text
@@ -305,9 +402,10 @@ impl Request for ResolveCompletionItem {
 pub enum HoverRequest {}
 
 impl Request for HoverRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentHover;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = HoverParams;
     type Result = Option<Hover>;
-    const METHOD: &'static str = "textDocument/hover";
 }
 
 /// The signature help request is sent from the client to the server to request signature information at
@@ -316,74 +414,92 @@ impl Request for HoverRequest {
 pub enum SignatureHelpRequest {}
 
 impl Request for SignatureHelpRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentSignatureHelp;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SignatureHelpParams;
     type Result = Option<SignatureHelp>;
-    const METHOD: &'static str = "textDocument/signatureHelp";
 }
-
-#[derive(Debug)]
-pub enum GotoDeclaration {}
-pub type GotoDeclarationParams = GotoDefinitionParams;
-pub type GotoDeclarationResponse = GotoDefinitionResponse;
 
 /// The goto declaration request is sent from the client to the server to resolve the declaration location of
 /// a symbol at a given text document position.
-impl Request for GotoDeclaration {
-    type Params = GotoDeclarationParams;
-    type Result = Option<GotoDeclarationResponse>;
-    const METHOD: &'static str = "textDocument/declaration";
+#[derive(Debug)]
+pub enum DeclarationRequest {}
+
+impl Request for DeclarationRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDeclaration;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+    type Params = DeclarationParams;
+    type Result = Option<DeclarationResponse>;
+}
+
+impl RequestWithPartialResults for DeclarationRequest {
+    type PartialResult = DeclarationPartialResponse;
 }
 
 /// The goto definition request is sent from the client to the server to resolve the definition location of
 /// a symbol at a given text document position.
 #[derive(Debug)]
-pub enum GotoDefinition {}
+pub enum DefinitionRequest {}
 
-impl Request for GotoDefinition {
-    type Params = GotoDefinitionParams;
-    type Result = Option<GotoDefinitionResponse>;
-    const METHOD: &'static str = "textDocument/definition";
+impl Request for DefinitionRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDefinition;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+    type Params = DefinitionParams;
+    type Result = Option<DefinitionResponse>;
+}
+
+impl RequestWithPartialResults for DefinitionRequest {
+    type PartialResult = DefinitionPartialResponse;
 }
 
 /// The references request is sent from the client to the server to resolve project-wide references for the
 /// symbol denoted by the given text document position.
 #[derive(Debug)]
-pub enum References {}
+pub enum ReferencesRequest {}
 
-impl Request for References {
+impl Request for ReferencesRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentReferences;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = ReferenceParams;
     type Result = Option<Vec<Location>>;
-    const METHOD: &'static str = "textDocument/references";
+}
+
+impl RequestWithPartialResults for ReferencesRequest {
+    type PartialResult = Vec<Location>;
 }
 
 /// The goto type definition request is sent from the client to the
 /// server to resolve the type definition location of a symbol at a
 /// given text document position.
 #[derive(Debug)]
-pub enum GotoTypeDefinition {}
+pub enum TypeDefinitionRequest {}
 
-pub type GotoTypeDefinitionParams = GotoDefinitionParams;
-pub type GotoTypeDefinitionResponse = GotoDefinitionResponse;
+impl Request for TypeDefinitionRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentTypeDefinition;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+    type Params = TypeDefinitionParams;
+    type Result = Option<TypeDefinitionResponse>;
+}
 
-impl Request for GotoTypeDefinition {
-    type Params = GotoTypeDefinitionParams;
-    type Result = Option<GotoTypeDefinitionResponse>;
-    const METHOD: &'static str = "textDocument/typeDefinition";
+impl RequestWithPartialResults for TypeDefinitionRequest {
+    type PartialResult = TypeDefinitionPartialResponse;
 }
 
 /// The goto implementation request is sent from the client to the
 /// server to resolve the implementation location of a symbol at a
 /// given text document position.
 #[derive(Debug)]
-pub enum GotoImplementation {}
+pub enum ImplementationRequest {}
 
-pub type GotoImplementationParams = GotoTypeDefinitionParams;
-pub type GotoImplementationResponse = GotoDefinitionResponse;
+impl Request for ImplementationRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentImplementation;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+    type Params = ImplementationParams;
+    type Result = Option<ImplementationResponse>;
+}
 
-impl Request for GotoImplementation {
-    type Params = GotoImplementationParams;
-    type Result = Option<GotoImplementationResponse>;
-    const METHOD: &'static str = "textDocument/implementation";
+impl RequestWithPartialResults for ImplementationRequest {
+    type PartialResult = ImplementationPartialResponse;
 }
 
 /// The document highlight request is sent from the client to the server to resolve a document highlights
@@ -397,9 +513,14 @@ impl Request for GotoImplementation {
 pub enum DocumentHighlightRequest {}
 
 impl Request for DocumentHighlightRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDocumentHighlight;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentHighlightParams;
     type Result = Option<Vec<DocumentHighlight>>;
-    const METHOD: &'static str = "textDocument/documentHighlight";
+}
+
+impl RequestWithPartialResults for DocumentHighlightRequest {
+    type PartialResult = Vec<DocumentHighlight>;
 }
 
 /// The document symbol request is sent from the client to the server to list all symbols found in a given
@@ -408,9 +529,14 @@ impl Request for DocumentHighlightRequest {
 pub enum DocumentSymbolRequest {}
 
 impl Request for DocumentSymbolRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDocumentSymbol;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentSymbolParams;
     type Result = Option<DocumentSymbolResponse>;
-    const METHOD: &'static str = "textDocument/documentSymbol";
+}
+
+impl RequestWithPartialResults for DocumentSymbolRequest {
+    type PartialResult = DocumentSymbolPartialResponse;
 }
 
 /// The workspace symbol request is sent from the client to the server to list project-wide symbols
@@ -419,32 +545,39 @@ impl Request for DocumentSymbolRequest {
 pub enum WorkspaceSymbolRequest {}
 
 impl Request for WorkspaceSymbolRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceSymbol;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WorkspaceSymbolParams;
     type Result = Option<WorkspaceSymbolResponse>;
-    const METHOD: &'static str = "workspace/symbol";
+}
+
+impl RequestWithPartialResults for WorkspaceSymbolRequest {
+    type PartialResult = WorkspaceSymbolPartialResponse;
 }
 
 /// The `workspaceSymbol/resolve` request is sent from the client to the server to resolve
 /// additional information for a given workspace symbol.
 #[derive(Debug)]
-pub enum WorkspaceSymbolResolve {}
+pub enum WorkspaceSymbolResolveRequest {}
 
-impl Request for WorkspaceSymbolResolve {
+impl Request for WorkspaceSymbolResolveRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceSymbolResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WorkspaceSymbol;
     type Result = WorkspaceSymbol;
-    const METHOD: &'static str = "workspaceSymbol/resolve";
 }
 
 /// The workspace/executeCommand request is sent from the client to the server to trigger command execution on the server.
 /// In most cases the server creates a WorkspaceEdit structure and applies the changes to the workspace using the request
 /// workspace/applyEdit which is sent from the server to the client.
 #[derive(Debug)]
-pub enum ExecuteCommand {}
+pub enum ExecuteCommandRequest {}
 
-impl Request for ExecuteCommand {
+impl Request for ExecuteCommandRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceExecuteCommand;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = ExecuteCommandParams;
-    type Result = Option<Value>;
-    const METHOD: &'static str = "workspace/executeCommand";
+    type Result = Option<LSPAny>;
 }
 
 /// The document will save request is sent from the client to the server before the document is
@@ -453,23 +586,25 @@ impl Request for ExecuteCommand {
 /// edits took too long or if a server constantly fails on this request. This is done to keep the
 /// save fast and reliable.
 #[derive(Debug)]
-pub enum WillSaveWaitUntil {}
+pub enum WillSaveWaitUntilRequest {}
 
-impl Request for WillSaveWaitUntil {
+impl Request for WillSaveWaitUntilRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentWillSaveWaitUntil;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WillSaveTextDocumentParams;
     type Result = Option<Vec<TextEdit>>;
-    const METHOD: &'static str = "textDocument/willSaveWaitUntil";
 }
 
 /// The workspace/applyEdit request is sent from the server to the client to modify resource on the
 /// client side.
 #[derive(Debug)]
-pub enum ApplyWorkspaceEdit {}
+pub enum ApplyWorkspaceEditRequest {}
 
-impl Request for ApplyWorkspaceEdit {
+impl Request for ApplyWorkspaceEditRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceApplyEdit;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ApplyWorkspaceEditParams;
-    type Result = ApplyWorkspaceEditResponse;
-    const METHOD: &'static str = "workspace/applyEdit";
+    type Result = ApplyWorkspaceEditResult;
 }
 
 /// The workspace/configuration request is sent from the server to the client to fetch configuration settings
@@ -486,12 +621,16 @@ impl Request for ApplyWorkspaceEdit {
 /// settings the configuration should be returned for the passed resource URI. If the client can’t provide a
 /// configuration setting for a given scope then null need to be present in the returned array.
 #[derive(Debug)]
-pub enum WorkspaceConfiguration {}
+pub enum WorkspaceConfigurationRequest {}
 
-impl Request for WorkspaceConfiguration {
+#[derive(Debug, Serialize, Deserialize, Default, PartialEq, Eq, Clone)]
+pub struct WorkspaceConfigurationResult(pub Vec<LSPAny>);
+
+impl Request for WorkspaceConfigurationRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceConfiguration;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ConfigurationParams;
-    type Result = Vec<Value>;
-    const METHOD: &'static str = "workspace/configuration";
+    type Result = WorkspaceConfigurationResult;
 }
 
 /// The code action request is sent from the client to the server to compute commands for a given text document
@@ -501,9 +640,14 @@ impl Request for WorkspaceConfiguration {
 pub enum CodeActionRequest {}
 
 impl Request for CodeActionRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentCodeAction;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CodeActionParams;
-    type Result = Option<CodeActionResponse>;
-    const METHOD: &'static str = "textDocument/codeAction";
+    type Result = Option<Vec<CodeActionResponse>>;
+}
+
+impl RequestWithPartialResults for CodeActionRequest {
+    type PartialResult = Vec<CodeActionPartialResponse>;
 }
 
 /// The request is sent from the client to the server to resolve additional information for a given code action.
@@ -515,9 +659,10 @@ impl Request for CodeActionRequest {
 pub enum CodeActionResolveRequest {}
 
 impl Request for CodeActionResolveRequest {
+    const METHOD: RequestMethod = RequestMethod::CodeActionResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CodeAction;
     type Result = CodeAction;
-    const METHOD: &'static str = "codeAction/resolve";
 }
 
 /// The code lens request is sent from the client to the server to compute code lenses for a given text document.
@@ -525,20 +670,26 @@ impl Request for CodeActionResolveRequest {
 pub enum CodeLensRequest {}
 
 impl Request for CodeLensRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentCodeLens;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CodeLensParams;
     type Result = Option<Vec<CodeLens>>;
-    const METHOD: &'static str = "textDocument/codeLens";
+}
+
+impl RequestWithPartialResults for CodeLensRequest {
+    type PartialResult = Vec<CodeLens>;
 }
 
 /// The code lens resolve request is sent from the client to the server to resolve the command for a
 /// given code lens item.
 #[derive(Debug)]
-pub enum CodeLensResolve {}
+pub enum CodeLensResolveRequest {}
 
-impl Request for CodeLensResolve {
+impl Request for CodeLensResolveRequest {
+    const METHOD: RequestMethod = RequestMethod::CodeLensResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CodeLens;
     type Result = CodeLens;
-    const METHOD: &'static str = "codeLens/resolve";
 }
 
 /// The document links request is sent from the client to the server to request the location of links in a document.
@@ -546,51 +697,60 @@ impl Request for CodeLensResolve {
 pub enum DocumentLinkRequest {}
 
 impl Request for DocumentLinkRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDocumentLink;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentLinkParams;
     type Result = Option<Vec<DocumentLink>>;
-    const METHOD: &'static str = "textDocument/documentLink";
+}
+
+impl RequestWithPartialResults for DocumentLinkRequest {
+    type PartialResult = Vec<DocumentLink>;
 }
 
 /// The document link resolve request is sent from the client to the server to resolve the target of
 /// a given document link.
 #[derive(Debug)]
-pub enum DocumentLinkResolve {}
+pub enum DocumentLinkResolveRequest {}
 
-impl Request for DocumentLinkResolve {
+impl Request for DocumentLinkResolveRequest {
+    const METHOD: RequestMethod = RequestMethod::DocumentLinkResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentLink;
     type Result = DocumentLink;
-    const METHOD: &'static str = "documentLink/resolve";
 }
 
 /// The document formatting request is sent from the server to the client to format a whole document.
 #[derive(Debug)]
-pub enum Formatting {}
+pub enum DocumentFormattingRequest {}
 
-impl Request for Formatting {
+impl Request for DocumentFormattingRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentFormatting;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentFormattingParams;
     type Result = Option<Vec<TextEdit>>;
-    const METHOD: &'static str = "textDocument/formatting";
 }
 
 /// The document range formatting request is sent from the client to the server to format a given range in a document.
 #[derive(Debug)]
-pub enum RangeFormatting {}
+pub enum DocumentRangeFormattingRequest {}
 
-impl Request for RangeFormatting {
+impl Request for DocumentRangeFormattingRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentRangeFormatting;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentRangeFormattingParams;
     type Result = Option<Vec<TextEdit>>;
-    const METHOD: &'static str = "textDocument/rangeFormatting";
 }
 
 /// The document on type formatting request is sent from the client to the server to format parts of
 /// the document during typing.
 #[derive(Debug)]
-pub enum OnTypeFormatting {}
+pub enum DocumentOnTypeFormattingRequest {}
 
-impl Request for OnTypeFormatting {
+impl Request for DocumentOnTypeFormattingRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentOnTypeFormatting;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentOnTypeFormattingParams;
     type Result = Option<Vec<TextEdit>>;
-    const METHOD: &'static str = "textDocument/onTypeFormatting";
 }
 
 /// The linked editing request is sent from the client to the server to return for a given position in a document
@@ -599,33 +759,43 @@ impl Request for OnTypeFormatting {
 /// to all other ranges if the new content is valid. If no result-specific word pattern is provided, the word pattern from
 /// the client’s language configuration is used.
 #[derive(Debug)]
-pub enum LinkedEditingRange {}
+pub enum LinkedEditingRangeRequest {}
 
-impl Request for LinkedEditingRange {
+impl Request for LinkedEditingRangeRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentLinkedEditingRange;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = LinkedEditingRangeParams;
     type Result = Option<LinkedEditingRanges>;
-    const METHOD: &'static str = "textDocument/linkedEditingRange";
 }
 
 /// The rename request is sent from the client to the server to perform a workspace-wide rename of a symbol.
 #[derive(Debug)]
-pub enum Rename {}
+pub enum RenameRequest {}
 
-impl Request for Rename {
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct RenameResult(pub Option<WorkspaceEdit>);
+
+impl Request for RenameRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentRename;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = RenameParams;
-    type Result = Option<WorkspaceEdit>;
-    const METHOD: &'static str = "textDocument/rename";
+    type Result = RenameResult;
 }
 
 /// The document color request is sent from the client to the server to list all color references found in a given text document.
 /// Along with the range, a color value in RGB is returned.
 #[derive(Debug)]
-pub enum DocumentColor {}
+pub enum DocumentColorRequest {}
 
-impl Request for DocumentColor {
+impl Request for DocumentColorRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDocumentColor;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentColorParams;
     type Result = Vec<ColorInformation>;
-    const METHOD: &'static str = "textDocument/documentColor";
+}
+
+impl RequestWithPartialResults for DocumentColorRequest {
+    type PartialResult = Vec<ColorInformation>;
 }
 
 /// The color presentation request is sent from the client to the server to obtain a list of presentations for a color value
@@ -634,9 +804,14 @@ impl Request for DocumentColor {
 pub enum ColorPresentationRequest {}
 
 impl Request for ColorPresentationRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentColorPresentation;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = ColorPresentationParams;
     type Result = Vec<ColorPresentation>;
-    const METHOD: &'static str = "textDocument/colorPresentation";
+}
+
+impl RequestWithPartialResults for ColorPresentationRequest {
+    type PartialResult = Vec<ColorPresentation>;
 }
 
 /// The folding range request is sent from the client to the server to return all folding ranges found in a given text document.
@@ -644,9 +819,14 @@ impl Request for ColorPresentationRequest {
 pub enum FoldingRangeRequest {}
 
 impl Request for FoldingRangeRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentFoldingRange;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = FoldingRangeParams;
     type Result = Option<Vec<FoldingRange>>;
-    const METHOD: &'static str = "textDocument/foldingRange";
+}
+
+impl RequestWithPartialResults for FoldingRangeRequest {
+    type PartialResult = Vec<FoldingRange>;
 }
 
 /// The prepare rename request is sent from the client to the server to setup and test the validity of a rename operation
@@ -655,20 +835,29 @@ impl Request for FoldingRangeRequest {
 pub enum PrepareRenameRequest {}
 
 impl Request for PrepareRenameRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentPrepareRename;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = TextDocumentPositionParams;
-    type Result = Option<PrepareRenameResponse>;
-    const METHOD: &'static str = "textDocument/prepareRename";
+    type Result = Option<PrepareRenameResult>;
 }
 
+/// A request to provide inline completions in a document. The request's parameter is of
+/// type [`InlineCompletionParams`], the response is of type
+/// [InlineCompletion[]][InlineCompletion] or a Thenable that resolves to such.
+///
+/// @since 3.18.0
 #[derive(Debug)]
-#[cfg(feature = "proposed")]
 pub enum InlineCompletionRequest {}
 
-#[cfg(feature = "proposed")]
 impl Request for InlineCompletionRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentInlineCompletion;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InlineCompletionParams;
     type Result = Option<InlineCompletionResponse>;
-    const METHOD: &'static str = "textDocument/inlineCompletion";
+}
+
+impl RequestWithPartialResults for InlineCompletionRequest {
+    type PartialResult = Vec<InlineCompletionItem>;
 }
 
 /// The workspace/workspaceFolders request is sent from the server to the client to fetch the current open list of
@@ -677,21 +866,26 @@ impl Request for InlineCompletionRequest {
 #[derive(Debug)]
 pub enum WorkspaceFoldersRequest {}
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone)]
+pub struct WorkspaceFoldersResult(pub Option<Vec<WorkspaceFolder>>);
+
 impl Request for WorkspaceFoldersRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceWorkspaceFolders;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
-    type Result = Option<Vec<WorkspaceFolder>>;
-    const METHOD: &'static str = "workspace/workspaceFolders";
+    type Result = WorkspaceFoldersResult;
 }
 
 /// The `window/workDoneProgress/create` request is sent from the server
 /// to the client to ask the client to create a work done progress.
 #[derive(Debug)]
-pub enum WorkDoneProgressCreate {}
+pub enum WorkDoneProgressCreateRequest {}
 
-impl Request for WorkDoneProgressCreate {
+impl Request for WorkDoneProgressCreateRequest {
+    const METHOD: RequestMethod = RequestMethod::WindowWorkDoneProgressCreate;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = WorkDoneProgressCreateParams;
     type Result = ();
-    const METHOD: &'static str = "window/workDoneProgress/create";
 }
 
 /// The selection range request is sent from the client to the server to return
@@ -706,57 +900,88 @@ impl Request for WorkDoneProgressCreate {
 pub enum SelectionRangeRequest {}
 
 impl Request for SelectionRangeRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentSelectionRange;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SelectionRangeParams;
     type Result = Option<Vec<SelectionRange>>;
-    const METHOD: &'static str = "textDocument/selectionRange";
 }
 
-pub enum CallHierarchyPrepare {}
+impl RequestWithPartialResults for SelectionRangeRequest {
+    type PartialResult = Vec<SelectionRange>;
+}
 
-impl Request for CallHierarchyPrepare {
+pub enum CallHierarchyPrepareRequest {}
+
+impl Request for CallHierarchyPrepareRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentPrepareCallHierarchy;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CallHierarchyPrepareParams;
     type Result = Option<Vec<CallHierarchyItem>>;
-    const METHOD: &'static str = "textDocument/prepareCallHierarchy";
 }
 
-pub enum CallHierarchyIncomingCalls {}
+pub enum CallHierarchyIncomingCallsRequest {}
 
-impl Request for CallHierarchyIncomingCalls {
+impl Request for CallHierarchyIncomingCallsRequest {
+    const METHOD: RequestMethod = RequestMethod::CallHierarchyIncomingCalls;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CallHierarchyIncomingCallsParams;
     type Result = Option<Vec<CallHierarchyIncomingCall>>;
-    const METHOD: &'static str = "callHierarchy/incomingCalls";
 }
 
-pub enum CallHierarchyOutgoingCalls {}
+impl RequestWithPartialResults for CallHierarchyIncomingCallsRequest {
+    type PartialResult = Vec<CallHierarchyIncomingCall>;
+}
 
-impl Request for CallHierarchyOutgoingCalls {
+pub enum CallHierarchyOutgoingCallsRequest {}
+
+impl Request for CallHierarchyOutgoingCallsRequest {
+    const METHOD: RequestMethod = RequestMethod::CallHierarchyOutgoingCalls;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CallHierarchyOutgoingCallsParams;
     type Result = Option<Vec<CallHierarchyOutgoingCall>>;
-    const METHOD: &'static str = "callHierarchy/outgoingCalls";
 }
 
-pub enum SemanticTokensFullRequest {}
+impl RequestWithPartialResults for CallHierarchyOutgoingCallsRequest {
+    type PartialResult = Vec<CallHierarchyOutgoingCall>;
+}
 
-impl Request for SemanticTokensFullRequest {
+pub enum SemanticTokensRequest {}
+
+impl Request for SemanticTokensRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentSemanticTokensFull;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SemanticTokensParams;
-    type Result = Option<SemanticTokensResult>;
-    const METHOD: &'static str = "textDocument/semanticTokens/full";
+    type Result = Option<SemanticTokens>;
 }
 
-pub enum SemanticTokensFullDeltaRequest {}
+impl RequestWithPartialResults for SemanticTokensRequest {
+    type PartialResult = SemanticTokensPartialResult;
+}
 
-impl Request for SemanticTokensFullDeltaRequest {
+pub enum SemanticTokensDeltaRequest {}
+
+impl Request for SemanticTokensDeltaRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentSemanticTokensFullDelta;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SemanticTokensDeltaParams;
-    type Result = Option<SemanticTokensFullDeltaResult>;
-    const METHOD: &'static str = "textDocument/semanticTokens/full/delta";
+    type Result = Option<SemanticTokensDeltaResponse>;
+}
+
+impl RequestWithPartialResults for SemanticTokensDeltaRequest {
+    type PartialResult = SemanticTokensDeltaPartialResponse;
 }
 
 pub enum SemanticTokensRangeRequest {}
 
 impl Request for SemanticTokensRangeRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentSemanticTokensRange;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SemanticTokensRangeParams;
-    type Result = Option<SemanticTokensRangeResult>;
-    const METHOD: &'static str = "textDocument/semanticTokens/range";
+    type Result = Option<SemanticTokens>;
+}
+
+impl RequestWithPartialResults for SemanticTokensRangeRequest {
+    type PartialResult = SemanticTokensPartialResult;
 }
 
 /// The `workspace/semanticTokens/refresh` request is sent from the server to the client.
@@ -764,12 +989,13 @@ impl Request for SemanticTokensRangeRequest {
 /// As a result the client should ask the server to recompute the semantic tokens for these editors.
 /// This is useful if a server detects a project wide configuration change which requires a re-calculation of all semantic tokens.
 /// Note that the client still has the freedom to delay the re-calculation of the semantic tokens if for example an editor is currently not visible.
-pub enum SemanticTokensRefresh {}
+pub enum SemanticTokensRefreshRequest {}
 
-impl Request for SemanticTokensRefresh {
+impl Request for SemanticTokensRefreshRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceSemanticTokensRefresh;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
     type Result = ();
-    const METHOD: &'static str = "workspace/semanticTokens/refresh";
 }
 
 /// The workspace/codeLens/refresh request is sent from the server to the client.
@@ -777,56 +1003,75 @@ impl Request for SemanticTokensRefresh {
 /// As a result the client should ask the server to recompute the code lenses for these editors.
 /// This is useful if a server detects a configuration change which requires a re-calculation of all code lenses.
 /// Note that the client still has the freedom to delay the re-calculation of the code lenses if for example an editor is currently not visible.
-pub enum CodeLensRefresh {}
+pub enum CodeLensRefreshRequest {}
 
-impl Request for CodeLensRefresh {
+impl Request for CodeLensRefreshRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceCodeLensRefresh;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
     type Result = ();
-    const METHOD: &'static str = "workspace/codeLens/refresh";
 }
 
 /// The will create files request is sent from the client to the server before files are actually created as long as the creation is triggered from within the client. The request can return a WorkspaceEdit which will be applied to workspace before the files are created. Please note that clients might drop results if computing the edit took too long or if a server constantly fails on this request. This is done to keep creates fast and reliable.
-pub enum WillCreateFiles {}
+pub enum WillCreateFilesRequest {}
 
-impl Request for WillCreateFiles {
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct WillCreateFilesResult(pub Option<WorkspaceEdit>);
+
+impl Request for WillCreateFilesRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceWillCreateFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CreateFilesParams;
-    type Result = Option<WorkspaceEdit>;
-    const METHOD: &'static str = "workspace/willCreateFiles";
+    type Result = WillCreateFilesResult;
 }
 
 /// The will rename files request is sent from the client to the server before files are actually renamed as long as the rename is triggered from within the client. The request can return a WorkspaceEdit which will be applied to workspace before the files are renamed. Please note that clients might drop results if computing the edit took too long or if a server constantly fails on this request. This is done to keep renames fast and reliable.
-pub enum WillRenameFiles {}
+pub enum WillRenameFilesRequest {}
 
-impl Request for WillRenameFiles {
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct WillRenameFilesResult(pub Option<WorkspaceEdit>);
+
+impl Request for WillRenameFilesRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceWillRenameFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = RenameFilesParams;
-    type Result = Option<WorkspaceEdit>;
-    const METHOD: &'static str = "workspace/willRenameFiles";
+    type Result = WillRenameFilesResult;
 }
 
 /// The will delete files request is sent from the client to the server before files are actually deleted as long as the deletion is triggered from within the client. The request can return a WorkspaceEdit which will be applied to workspace before the files are deleted. Please note that clients might drop results if computing the edit took too long or if a server constantly fails on this request. This is done to keep deletes fast and reliable.
-pub enum WillDeleteFiles {}
+pub enum WillDeleteFilesRequest {}
 
-impl Request for WillDeleteFiles {
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct WillDeleteFilesResult(pub Option<WorkspaceEdit>);
+
+impl Request for WillDeleteFilesRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceWillDeleteFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DeleteFilesParams;
-    type Result = Option<WorkspaceEdit>;
-    const METHOD: &'static str = "workspace/willDeleteFiles";
+    type Result = WillDeleteFilesResult;
 }
 
 /// The show document request is sent from a server to a client to ask the client to display a particular document in the user interface.
-pub enum ShowDocument {}
+pub enum ShowDocumentRequest {}
 
-impl Request for ShowDocument {
+impl Request for ShowDocumentRequest {
+    const METHOD: RequestMethod = RequestMethod::WindowShowDocument;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ShowDocumentParams;
     type Result = ShowDocumentResult;
-    const METHOD: &'static str = "window/showDocument";
 }
 
 pub enum MonikerRequest {}
 
 impl Request for MonikerRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentMoniker;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = MonikerParams;
     type Result = Option<Vec<Moniker>>;
-    const METHOD: &'static str = "textDocument/moniker";
+}
+
+impl RequestWithPartialResults for MonikerRequest {
+    type PartialResult = Vec<Moniker>;
 }
 
 /// The inlay hints request is sent from the client to the server to compute inlay hints for a given
@@ -834,9 +1079,14 @@ impl Request for MonikerRequest {
 pub enum InlayHintRequest {}
 
 impl Request for InlayHintRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentInlayHint;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InlayHintParams;
     type Result = Option<Vec<InlayHint>>;
-    const METHOD: &'static str = "textDocument/inlayHint";
+}
+
+impl RequestWithPartialResults for InlayHintRequest {
+    type PartialResult = Vec<InlayHint>;
 }
 
 /// The `inlayHint/resolve` request is sent from the client to the server to resolve additional
@@ -846,9 +1096,10 @@ impl Request for InlayHintRequest {
 pub enum InlayHintResolveRequest {}
 
 impl Request for InlayHintResolveRequest {
+    const METHOD: RequestMethod = RequestMethod::InlayHintResolve;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InlayHint;
     type Result = InlayHint;
-    const METHOD: &'static str = "inlayHint/resolve";
 }
 
 /// The `workspace/inlayHint/refresh` request is sent from the server to the client. Servers can use
@@ -860,9 +1111,10 @@ impl Request for InlayHintResolveRequest {
 pub enum InlayHintRefreshRequest {}
 
 impl Request for InlayHintRefreshRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceInlineValueRefresh;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
     type Result = ();
-    const METHOD: &'static str = "workspace/inlayHint/refresh";
 }
 
 /// The inline value request is sent from the client to the server to compute inline values for a
@@ -870,9 +1122,14 @@ impl Request for InlayHintRefreshRequest {
 pub enum InlineValueRequest {}
 
 impl Request for InlineValueRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentInlineValue;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InlineValueParams;
-    type Result = Option<InlineValue>;
-    const METHOD: &'static str = "textDocument/inlineValue";
+    type Result = Option<Vec<InlineValue>>;
+}
+
+impl RequestWithPartialResults for InlineValueRequest {
+    type PartialResult = Vec<InlineValue>;
 }
 
 /// The `workspace/inlineValue/refresh` request is sent from the server to the client. Servers can
@@ -884,9 +1141,10 @@ impl Request for InlineValueRequest {
 pub enum InlineValueRefreshRequest {}
 
 impl Request for InlineValueRefreshRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceInlineValueRefresh;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
     type Result = ();
-    const METHOD: &'static str = "workspace/inlineValue/refresh";
 }
 
 /// The text document diagnostic request is sent from the client to the server to ask the server to
@@ -896,9 +1154,14 @@ impl Request for InlineValueRefreshRequest {
 pub enum DocumentDiagnosticRequest {}
 
 impl Request for DocumentDiagnosticRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentDiagnostic;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DocumentDiagnosticParams;
-    type Result = DocumentDiagnosticReportResult;
-    const METHOD: &'static str = "textDocument/diagnostic";
+    type Result = DocumentDiagnosticReport;
+}
+
+impl RequestWithPartialResults for DocumentDiagnosticRequest {
+    type PartialResult = DocumentDiagnosticReportProgress;
 }
 
 /// The workspace diagnostic request is sent from the client to the server to ask the server to
@@ -911,9 +1174,14 @@ impl Request for DocumentDiagnosticRequest {
 pub enum WorkspaceDiagnosticRequest {}
 
 impl Request for WorkspaceDiagnosticRequest {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceDiagnostic;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WorkspaceDiagnosticParams;
-    const METHOD: &'static str = "workspace/diagnostic";
-    type Result = WorkspaceDiagnosticReportResult;
+    type Result = WorkspaceDiagnosticReport;
+}
+
+impl RequestWithPartialResults for WorkspaceDiagnosticRequest {
+    type PartialResult = WorkspaceDiagnosticReportPartialResult;
 }
 
 /// The `workspace/diagnostic/refresh` request is sent from the server to the client. Servers can
@@ -924,9 +1192,10 @@ impl Request for WorkspaceDiagnosticRequest {
 pub enum WorkspaceDiagnosticRefresh {}
 
 impl Request for WorkspaceDiagnosticRefresh {
+    const METHOD: RequestMethod = RequestMethod::WorkspaceDiagnosticRefresh;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ();
     type Result = ();
-    const METHOD: &'static str = "workspace/diagnostic/refresh";
 }
 
 /// The type hierarchy request is sent from the client to the server to return a type hierarchy for
@@ -935,12 +1204,13 @@ impl Request for WorkspaceDiagnosticRefresh {
 ///
 /// 1. first a type hierarchy item is prepared for the given text document position.
 /// 2. for a type hierarchy item the supertype or subtype type hierarchy items are resolved.
-pub enum TypeHierarchyPrepare {}
+pub enum TypeHierarchyPrepareRequest {}
 
-impl Request for TypeHierarchyPrepare {
+impl Request for TypeHierarchyPrepareRequest {
+    const METHOD: RequestMethod = RequestMethod::TextDocumentPrepareTypeHierarchy;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = TypeHierarchyPrepareParams;
     type Result = Option<Vec<TypeHierarchyItem>>;
-    const METHOD: &'static str = "textDocument/prepareTypeHierarchy";
 }
 
 /// The `typeHierarchy/supertypes` request is sent from the client to the server to resolve the
@@ -948,121 +1218,32 @@ impl Request for TypeHierarchyPrepare {
 /// valid type from item in the params. The request doesn’t define its own client and server
 /// capabilities. It is only issued if a server registers for the
 /// `textDocument/prepareTypeHierarchy` request.
-pub enum TypeHierarchySupertypes {}
+pub enum TypeHierarchySupertypesRequest {}
 
-impl Request for TypeHierarchySupertypes {
+impl Request for TypeHierarchySupertypesRequest {
+    const METHOD: RequestMethod = RequestMethod::TypeHierarchySupertypes;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = TypeHierarchySupertypesParams;
     type Result = Option<Vec<TypeHierarchyItem>>;
-    const METHOD: &'static str = "typeHierarchy/supertypes";
+}
+
+impl RequestWithPartialResults for TypeHierarchySupertypesRequest {
+    type PartialResult = Vec<TypeHierarchyItem>;
 }
 
 /// The `typeHierarchy/subtypes` request is sent from the client to the server to resolve the
 /// subtypes for a given type hierarchy item. Will return null if the server couldn’t infer a valid
 /// type from item in the params. The request doesn’t define its own client and server capabilities.
 /// It is only issued if a server registers for the textDocument/prepareTypeHierarchy request.
-pub enum TypeHierarchySubtypes {}
+pub enum TypeHierarchySubtypesRequest {}
 
-impl Request for TypeHierarchySubtypes {
+impl Request for TypeHierarchySubtypesRequest {
+    const METHOD: RequestMethod = RequestMethod::TypeHierarchySubtypes;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = TypeHierarchySubtypesParams;
     type Result = Option<Vec<TypeHierarchyItem>>;
-    const METHOD: &'static str = "typeHierarchy/subtypes";
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    fn fake_call<R>()
-    where
-        R: Request,
-        R::Params: serde::Serialize,
-        R::Result: serde::de::DeserializeOwned,
-    {
-    }
-
-    macro_rules! check_macro {
-        ($name:tt) => {
-            // check whether the macro name matches the method
-            assert_eq!(<lsp_request!($name) as Request>::METHOD, $name);
-            // test whether type checking passes for each component
-            fake_call::<lsp_request!($name)>();
-        };
-    }
-
-    #[test]
-    fn check_macro_definitions() {
-        check_macro!("initialize");
-        check_macro!("shutdown");
-
-        check_macro!("window/showDocument");
-        check_macro!("window/showMessageRequest");
-        check_macro!("window/workDoneProgress/create");
-
-        check_macro!("client/registerCapability");
-        check_macro!("client/unregisterCapability");
-
-        check_macro!("textDocument/willSaveWaitUntil");
-        check_macro!("textDocument/completion");
-        check_macro!("textDocument/hover");
-        check_macro!("textDocument/signatureHelp");
-        check_macro!("textDocument/declaration");
-        check_macro!("textDocument/definition");
-        check_macro!("textDocument/references");
-        check_macro!("textDocument/documentHighlight");
-        check_macro!("textDocument/documentSymbol");
-        check_macro!("textDocument/codeAction");
-        check_macro!("textDocument/codeLens");
-        check_macro!("textDocument/documentLink");
-        check_macro!("textDocument/rangeFormatting");
-        check_macro!("textDocument/onTypeFormatting");
-        check_macro!("textDocument/formatting");
-        check_macro!("textDocument/rename");
-        check_macro!("textDocument/documentColor");
-        check_macro!("textDocument/colorPresentation");
-        check_macro!("textDocument/foldingRange");
-        check_macro!("textDocument/prepareRename");
-        check_macro!("textDocument/implementation");
-        check_macro!("textDocument/selectionRange");
-        check_macro!("textDocument/typeDefinition");
-        check_macro!("textDocument/moniker");
-        check_macro!("textDocument/linkedEditingRange");
-        check_macro!("textDocument/prepareCallHierarchy");
-        check_macro!("textDocument/prepareTypeHierarchy");
-        check_macro!("textDocument/semanticTokens/full");
-        check_macro!("textDocument/semanticTokens/full/delta");
-        check_macro!("textDocument/semanticTokens/range");
-        check_macro!("textDocument/inlayHint");
-        check_macro!("textDocument/inlineValue");
-        check_macro!("textDocument/diagnostic");
-
-        check_macro!("workspace/applyEdit");
-        check_macro!("workspace/symbol");
-        check_macro!("workspace/executeCommand");
-        check_macro!("workspace/configuration");
-        check_macro!("workspace/diagnostic");
-        check_macro!("workspace/diagnostic/refresh");
-        check_macro!("workspace/willCreateFiles");
-        check_macro!("workspace/willRenameFiles");
-        check_macro!("workspace/willDeleteFiles");
-        check_macro!("workspace/workspaceFolders");
-        check_macro!("workspace/semanticTokens/refresh");
-        check_macro!("workspace/codeLens/refresh");
-        check_macro!("workspace/inlayHint/refresh");
-        check_macro!("workspace/inlineValue/refresh");
-
-        check_macro!("callHierarchy/incomingCalls");
-        check_macro!("callHierarchy/outgoingCalls");
-        check_macro!("codeAction/resolve");
-        check_macro!("codeLens/resolve");
-        check_macro!("completionItem/resolve");
-        check_macro!("documentLink/resolve");
-        check_macro!("inlayHint/resolve");
-        check_macro!("typeHierarchy/subtypes");
-        check_macro!("typeHierarchy/supertypes");
-        check_macro!("workspaceSymbol/resolve");
-    }
-
-    #[test]
-    #[cfg(feature = "proposed")]
-    fn check_proposed_macro_definitions() {}
+impl RequestWithPartialResults for TypeHierarchySubtypesRequest {
+    type PartialResult = Vec<TypeHierarchyItem>;
 }

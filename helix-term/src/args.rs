@@ -33,7 +33,7 @@ impl Args {
             let (filename, position) = parse_file(file_with_position);
 
             // Before setting the working directory, resolve all the paths in args.files
-            let filename = helix_stdx::path::canonicalize(filename);
+            let filename = stdx::path::canonicalize(filename);
 
             args.files
                 .entry(filename)

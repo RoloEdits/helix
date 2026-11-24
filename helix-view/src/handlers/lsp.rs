@@ -10,8 +10,10 @@ use crate::{DocumentId, Editor, ViewId};
 use helix_core::diagnostic::DiagnosticProvider;
 use helix_core::Uri;
 use helix_event::register_hook;
-use helix_lsp::util::generate_transaction_from_edits;
-use helix_lsp::{lsp, LanguageServerId, OffsetEncoding};
+use log::error;
+use lsp::types::{Command, Diagnostic, DocumentChange, Edit, TextEdit, WorkspaceEdit};
+use lsp::util::generate_transaction_from_edits;
+use lsp::{types, LanguageServerId, OffsetEncoding};
 
 use super::Handlers;
 
@@ -104,15 +106,15 @@ impl Display for ApplyEditErrorKind {
 impl Editor {
     fn apply_text_edits(
         &mut self,
-        url: &helix_lsp::Url,
+        url: &lsp::types::Uri,
         version: Option<i32>,
-        text_edits: Vec<lsp::TextEdit>,
+        text_edits: Vec<TextEdit>,
         offset_encoding: OffsetEncoding,
     ) -> Result<(), ApplyEditErrorKind> {
         let uri = match Uri::try_from(url) {
             Ok(uri) => uri,
             Err(err) => {
-                log::error!("{err}");
+                error!("{err}");
                 return Err(err.into());
             }
         };
@@ -126,7 +128,7 @@ impl Editor {
                     path.to_string_lossy(),
                     err
                 );
-                log::error!("{}", err);
+                error!("{}", err);
                 self.set_error(err);
                 return Err(ApplyEditErrorKind::FileNotFound);
             }
@@ -136,7 +138,7 @@ impl Editor {
         if let Some(version) = version {
             if version != doc.version() {
                 let err = format!("outdated workspace edit for {path:?}");
-                log::error!("{err}, expected {} but got {version}", doc.version());
+                error!("{err}, expected {} but got {version}", doc.version());
                 self.set_error(err);
                 return Err(ApplyEditErrorKind::DocumentChanged);
             }
@@ -157,74 +159,143 @@ impl Editor {
     pub fn apply_workspace_edit(
         &mut self,
         offset_encoding: OffsetEncoding,
-        workspace_edit: &lsp::WorkspaceEdit,
+        workspace_edit: &WorkspaceEdit,
     ) -> Result<(), ApplyEditError> {
-        if let Some(ref document_changes) = workspace_edit.document_changes {
-            match document_changes {
-                lsp::DocumentChanges::Edits(document_edits) => {
-                    for (i, document_edit) in document_edits.iter().enumerate() {
-                        let edits = document_edit
+        let editor = self;
+
+        // ASSUMPTION:
+        // If `Uri` gets another variant than `Path`, the below `expect`'s
+        // may no longer be valid.
+
+        if let Some(document_changes) = workspace_edit
+            .document_changes
+            .as_ref()
+            .map(|document_changes| document_changes.as_slice())
+        {
+            for (idx, document_change) in document_changes.iter().enumerate() {
+                match document_change {
+                    DocumentChange::TextDocumentEdit(text_document_edit) => {
+                        let edits = text_document_edit
                             .edits
                             .iter()
                             .map(|edit| match edit {
-                                lsp::OneOf::Left(text_edit) => text_edit,
-                                lsp::OneOf::Right(annotated_text_edit) => {
+                                Edit::TextEdit(text_edit) => text_edit,
+                                Edit::AnnotatedTextEdit(annotated_text_edit) => {
                                     &annotated_text_edit.text_edit
                                 }
+                                Edit::SnippetTextEdit(snippet_text_edit) => todo!(),
                             })
                             .cloned()
                             .collect();
-                        self.apply_text_edits(
-                            &document_edit.text_document.uri,
-                            document_edit.text_document.version,
-                            edits,
-                            offset_encoding,
-                        )
-                        .map_err(|kind| ApplyEditError {
-                            kind,
-                            failed_change_idx: i,
-                        })?;
-                    }
-                }
-                lsp::DocumentChanges::Operations(operations) => {
-                    log::debug!("document changes - operations: {:?}", operations);
-                    for (i, operation) in operations.iter().enumerate() {
-                        match operation {
-                            lsp::DocumentChangeOperation::Op(op) => {
-                                self.apply_document_resource_op(op).map_err(|err| {
-                                    ApplyEditError {
-                                        kind: err,
-                                        failed_change_idx: i,
-                                    }
-                                })?;
-                            }
 
-                            lsp::DocumentChangeOperation::Edit(document_edit) => {
-                                let edits = document_edit
-                                    .edits
-                                    .iter()
-                                    .map(|edit| match edit {
-                                        lsp::OneOf::Left(text_edit) => text_edit,
-                                        lsp::OneOf::Right(annotated_text_edit) => {
-                                            &annotated_text_edit.text_edit
-                                        }
-                                    })
-                                    .cloned()
-                                    .collect();
-                                self.apply_text_edits(
-                                    &document_edit.text_document.uri,
-                                    document_edit.text_document.version,
-                                    edits,
-                                    offset_encoding,
-                                )
-                                .map_err(|kind| {
-                                    ApplyEditError {
-                                        kind,
-                                        failed_change_idx: i,
-                                    }
-                                })?;
-                            }
+                        editor
+                            .apply_text_edits(
+                                &text_document_edit
+                                    .text_document
+                                    .text_document_identifier
+                                    .uri,
+                                text_document_edit.text_document.version,
+                                edits,
+                                offset_encoding,
+                            )
+                            .map_err(|kind| ApplyEditError {
+                                kind,
+                                failed_change_idx: idx,
+                            })?;
+                    }
+                    DocumentChange::CreateFile(create_file) => {
+                        let uri =
+                            Uri::try_from(&create_file.uri).map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::InvalidUrl(err),
+                                failed_change_idx: idx,
+                            })?;
+                        let path = uri.as_path().expect("URIs are valid paths");
+                        let options = create_file.options.as_ref();
+
+                        if !path.exists()
+                            || may_replace(
+                                path,
+                                options.and_then(|o| o.overwrite),
+                                options.and_then(|o| o.ignore_if_exists),
+                            )
+                            .map_err(|kind| ApplyEditError {
+                                kind,
+                                failed_change_idx: idx,
+                            })?
+                        {
+                            editor
+                                .create_path(path, false)
+                                .map_err(|err| ApplyEditError {
+                                    kind: ApplyEditErrorKind::IoError(err),
+                                    failed_change_idx: idx,
+                                })?
                         }
+                    }
+                    DocumentChange::RenameFile(rename_file) => {
+                        let from_uri =
+                            Uri::try_from(&rename_file.old_uri).map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::InvalidUrl(err),
+                                failed_change_idx: idx,
+                            })?;
+                        let from = from_uri.as_path().expect("URIs are valid paths");
+
+                        let to_uri =
+                            Uri::try_from(&rename_file.new_uri).map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::InvalidUrl(err),
+                                failed_change_idx: idx,
+                            })?;
+                        let to = to_uri.as_path().expect("URIs are valid paths");
+
+                        let options = rename_file.options.as_ref();
+
+                        // A case-only rename on a case-insensitive filesystem
+                        if !to.exists()
+                            || same_file::is_same_file(from, to).unwrap_or(false)
+                            || may_replace(
+                                to,
+                                options.and_then(|o| o.overwrite),
+                                options.and_then(|o| o.ignore_if_exists),
+                            )
+                            .map_err(|err| ApplyEditError {
+                                kind: err,
+                                failed_change_idx: idx,
+                            })?
+                        {
+                            editor.move_path(from, to).map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::IoError(err),
+                                failed_change_idx: idx,
+                            })?;
+                        }
+                    }
+                    DocumentChange::DeleteFile(delete_file) => {
+                        let uri =
+                            Uri::try_from(&delete_file.uri).map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::InvalidUrl(err),
+                                failed_change_idx: idx,
+                            })?;
+                        let path = uri.as_path().expect("URIs are valid paths");
+
+                        let ignore_if_not_exists = delete_file
+                            .options
+                            .as_ref()
+                            .is_some_and(|options| options.ignore_if_not_exists.unwrap_or(false));
+
+                        if ignore_if_not_exists && !path.exists() {
+                            return Ok(());
+                        }
+
+                        let recursive = delete_file
+                            .options
+                            .as_ref()
+                            .and_then(|options| options.recursive)
+                            .unwrap_or(false);
+
+                        editor
+                            .delete_path(path, recursive)
+                            .map_err(|err| ApplyEditError {
+                                kind: ApplyEditErrorKind::IoError(err),
+                                failed_change_idx: idx,
+                            })?;
                     }
                 }
             }
@@ -234,77 +305,17 @@ impl Editor {
 
         if let Some(ref changes) = workspace_edit.changes {
             log::debug!("workspace changes: {:?}", changes);
-            for (i, (uri, text_edits)) in changes.iter().enumerate() {
+            for (idx, (uri, text_edits)) in changes.iter().enumerate() {
                 let text_edits = text_edits.to_vec();
-                self.apply_text_edits(uri, None, text_edits, offset_encoding)
+                editor
+                    .apply_text_edits(uri, None, text_edits, offset_encoding)
                     .map_err(|kind| ApplyEditError {
                         kind,
-                        failed_change_idx: i,
+                        failed_change_idx: idx,
                     })?;
             }
         }
 
-        Ok(())
-    }
-
-    fn apply_document_resource_op(
-        &mut self,
-        op: &lsp::ResourceOp,
-    ) -> Result<(), ApplyEditErrorKind> {
-        use lsp::ResourceOp;
-        // NOTE: If `Uri` gets another variant than `Path`, the below `expect`s
-        // may no longer be valid.
-        match op {
-            ResourceOp::Create(op) => {
-                let uri = Uri::try_from(&op.uri)?;
-                let path = uri.as_path().expect("URIs are valid paths");
-                let options = op.options.as_ref();
-                if !path.exists()
-                    || may_replace(
-                        path,
-                        options.and_then(|o| o.overwrite),
-                        options.and_then(|o| o.ignore_if_exists),
-                    )?
-                {
-                    self.create_path(path, false)?;
-                }
-            }
-            ResourceOp::Delete(op) => {
-                let uri = Uri::try_from(&op.uri)?;
-                let path = uri.as_path().expect("URIs are valid paths");
-                let ignore_if_not_exists = op
-                    .options
-                    .as_ref()
-                    .is_some_and(|options| options.ignore_if_not_exists.unwrap_or(false));
-                if ignore_if_not_exists && !path.exists() {
-                    return Ok(());
-                }
-                let recursive = op
-                    .options
-                    .as_ref()
-                    .and_then(|options| options.recursive)
-                    .unwrap_or(false);
-                self.delete_path(path, recursive)?;
-            }
-            ResourceOp::Rename(op) => {
-                let from_uri = Uri::try_from(&op.old_uri)?;
-                let from = from_uri.as_path().expect("URIs are valid paths");
-                let to_uri = Uri::try_from(&op.new_uri)?;
-                let to = to_uri.as_path().expect("URIs are valid paths");
-                let options = op.options.as_ref();
-                // A case-only rename on a case-insensitive filesystem
-                if !to.exists()
-                    || same_file::is_same_file(from, to).unwrap_or(false)
-                    || may_replace(
-                        to,
-                        options.and_then(|o| o.overwrite),
-                        options.and_then(|o| o.ignore_if_exists),
-                    )?
-                {
-                    self.move_path(from, to)?;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -313,7 +324,7 @@ impl Editor {
         provider: &DiagnosticProvider,
         uri: Uri,
         version: Option<i32>,
-        mut diagnostics: Vec<lsp::Diagnostic>,
+        mut diagnostics: Vec<Diagnostic>,
     ) {
         let doc = self
             .documents
@@ -334,7 +345,7 @@ impl Editor {
         {
             if !lang_conf.persistent_diagnostic_sources.is_empty() {
                 // Sort diagnostics first by severity and then by line numbers.
-                // Note: The `lsp::DiagnosticSeverity` enum is already defined in decreasing order
+                // NOTE: The `DiagnosticSeverity` enum is already defined in decreasing order
                 diagnostics.sort_by_key(|d| (d.severity, d.range.start));
             }
             for source in &lang_conf.persistent_diagnostic_sources {
@@ -376,7 +387,7 @@ impl Editor {
 
         if let Some(doc) = doc {
             let diagnostic_of_language_server_and_not_in_unchanged_sources =
-                |diagnostic: &lsp::Diagnostic, d_provider: &DiagnosticProvider| {
+                |diagnostic: &Diagnostic, d_provider: &DiagnosticProvider| {
                     d_provider == provider
                         && diagnostic
                             .source
@@ -396,20 +407,22 @@ impl Editor {
         }
     }
 
-    pub fn execute_lsp_command(&mut self, command: lsp::Command, server_id: LanguageServerId) {
-        // the command is executed on the server and communicated back
-        // to the client asynchronously using workspace edits
-        let Some(future) = self
+    pub fn execute_lsp_command(&mut self, server_id: LanguageServerId, command: Command) {
+        let editor = self;
+
+        // The command is executed on the server and communicated back
+        // to the client asynchronously using workspace edits.
+        let Some(future) = editor
             .language_server_by_id(server_id)
-            .and_then(|server| server.command(command))
+            .and_then(|language_server| language_server.command(command))
         else {
-            self.set_error("Language server does not support executing commands");
+            editor.set_error("Language server does not support executing commands");
             return;
         };
 
         tokio::spawn(async move {
             if let Err(err) = future.await {
-                log::error!("Error executing LSP command: {err}");
+                error!("Error executing LSP command: {err}");
             }
         });
     }
@@ -437,7 +450,7 @@ pub fn register_hooks(_handlers: &Handlers) {
     });
 
     register_hook!(move |event: &mut DocumentDidChange<'_>| {
-        // Send textDocument/didChange notifications.
+        // Send `textDocument/didChange` notifications.
         if !event.ghost_transaction {
             for language_server in event.doc.language_servers() {
                 language_server.text_document_did_change(

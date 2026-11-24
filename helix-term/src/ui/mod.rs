@@ -20,7 +20,6 @@ use crate::filter_picker_entry;
 use crate::job::{self, Callback};
 pub use completion::Completion;
 pub use editor::EditorView;
-use helix_stdx::rope;
 use helix_view::theme::Style;
 pub use markdown::Markdown;
 pub use menu::Menu;
@@ -29,6 +28,7 @@ pub use popup::Popup;
 pub use prompt::{Prompt, PromptEvent};
 pub use select::Select;
 pub use spinner::{ProgressSpinners, Spinner};
+use stdx::rope;
 pub use text::Text;
 
 use helix_view::{view::Jump, Editor};
@@ -345,7 +345,7 @@ pub fn file_explorer(root: PathBuf, editor: &Editor) -> Result<FileExplorer, std
         (root, directory_style),
         move |cx, (path, is_dir): &(PathBuf, bool), action| {
             if *is_dir {
-                let new_root = helix_stdx::path::normalize(path);
+                let new_root = stdx::path::normalize(path);
                 let callback = Box::pin(async move {
                     let call: Callback =
                         Callback::EditorCompositor(Box::new(move |editor, compositor| {
@@ -627,7 +627,7 @@ pub mod completers {
         use std::path::Path;
 
         let is_tilde = input == "~";
-        let path = helix_stdx::path::expand_tilde(Path::new(input));
+        let path = stdx::path::expand_tilde(Path::new(input));
 
         let (dir, file_name) = if input.ends_with(std::path::MAIN_SEPARATOR) {
             (path, None)
@@ -648,7 +648,7 @@ pub mod completers {
                 match path.parent() {
                     Some(path) if !path.as_os_str().is_empty() => Cow::Borrowed(path),
                     // Path::new("h")'s parent is Some("")...
-                    _ => Cow::Owned(helix_stdx::env::current_working_dir()),
+                    _ => Cow::Owned(stdx::env::current_working_dir()),
                 }
             };
 

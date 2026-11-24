@@ -51,31 +51,29 @@ fn request_document_links(editor: &mut Editor, doc_id: DocumentId) {
     let mut seen_language_servers = HashSet::new();
     let mut futures: FuturesUnordered<_> = doc
         .language_servers_with_feature(LanguageServerFeature::DocumentLinks)
-        .filter(|ls| seen_language_servers.insert(ls.id()))
+        .filter(|language_server| seen_language_servers.insert(language_server.id()))
         .filter_map(|language_server| {
             let text = doc.text().clone();
             let offset_encoding = language_server.offset_encoding();
             let language_server_id = language_server.id();
+
             let future = language_server.text_document_document_link(doc.identifier(), None)?;
 
             Some(async move {
                 let links = future.await?.unwrap_or_default();
+
                 let links: Vec<_> = links
                     .into_iter()
                     .filter_map(|link| {
-                        let start = helix_lsp::util::lsp_pos_to_pos(
-                            &text,
-                            link.range.start,
-                            offset_encoding,
-                        )?;
-                        let end = helix_lsp::util::lsp_pos_to_pos(
-                            &text,
-                            link.range.end,
-                            offset_encoding,
-                        )?;
+                        let start =
+                            lsp::util::lsp_pos_to_pos(&text, link.range.start, offset_encoding)?;
+                        let end =
+                            lsp::util::lsp_pos_to_pos(&text, link.range.end, offset_encoding)?;
+
                         if start > end {
                             return None;
                         }
+
                         Some(DocumentLink {
                             start,
                             end,
@@ -84,6 +82,7 @@ fn request_document_links(editor: &mut Editor, doc_id: DocumentId) {
                         })
                     })
                     .collect();
+
                 anyhow::Ok(links)
             })
         })
@@ -157,7 +156,7 @@ pub(super) fn register_hooks(handlers: &Handlers) {
 
     register_hook!(move |event: &mut LanguageServerExited<'_>| {
         for doc in event.editor.documents_mut() {
-            if doc.supports_language_server(event.server_id) {
+            if doc.supports_language_server(event.id) {
                 doc.document_links.clear();
             }
         }

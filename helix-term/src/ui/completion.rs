@@ -8,7 +8,6 @@ use crate::{
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
 use helix_core::{self as core, chars, fuzzy::MATCHER, Assoc, Change, Transaction};
-use helix_lsp::{lsp, util, OffsetEncoding};
 use helix_view::{
     editor::CompleteAction,
     handlers::lsp::SignatureHelpInvoked,
@@ -16,6 +15,11 @@ use helix_view::{
     ViewId,
 };
 use helix_view::{graphics::Rect, Document, Editor};
+use log::error;
+use lsp::types::{
+    CompletionItemKind, CompletionItemTextEdit, Documentation, MarkupContent, MarkupKind, TextEdit,
+};
+use lsp::{util, LanguageServer, OffsetEncoding};
 use nucleo::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Utf32Str,
@@ -30,12 +34,12 @@ impl menu::Item for CompletionItem {
 
     fn format(&self, dir_style: &Self::Data) -> menu::Row<'_> {
         let deprecated = match self {
+            #[expect(deprecated)]
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => {
                 item.deprecated.unwrap_or_default()
-                    || item
-                        .tags
-                        .as_ref()
-                        .is_some_and(|tags| tags.contains(&lsp::CompletionItemTag::DEPRECATED))
+                    || item.tags.as_ref().is_some_and(|tags| {
+                        tags.contains(&lsp::types::CompletionItemTag::Deprecated)
+                    })
             }
             CompletionItem::Other(_) => false,
         };
@@ -47,30 +51,28 @@ impl menu::Item for CompletionItem {
 
         let kind = match self {
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => match item.kind {
-                Some(lsp::CompletionItemKind::TEXT) => "text".into(),
-                Some(lsp::CompletionItemKind::METHOD) => "method".into(),
-                Some(lsp::CompletionItemKind::FUNCTION) => "function".into(),
-                Some(lsp::CompletionItemKind::CONSTRUCTOR) => "constructor".into(),
-                Some(lsp::CompletionItemKind::FIELD) => "field".into(),
-                Some(lsp::CompletionItemKind::VARIABLE) => "variable".into(),
-                Some(lsp::CompletionItemKind::CLASS) => "class".into(),
-                Some(lsp::CompletionItemKind::INTERFACE) => "interface".into(),
-                Some(lsp::CompletionItemKind::MODULE) => "module".into(),
-                Some(lsp::CompletionItemKind::PROPERTY) => "property".into(),
-                Some(lsp::CompletionItemKind::UNIT) => "unit".into(),
-                Some(lsp::CompletionItemKind::VALUE) => "value".into(),
-                Some(lsp::CompletionItemKind::ENUM) => "enum".into(),
-                Some(lsp::CompletionItemKind::KEYWORD) => "keyword".into(),
-                Some(lsp::CompletionItemKind::SNIPPET) => "snippet".into(),
-                Some(lsp::CompletionItemKind::COLOR) => item
+                Some(CompletionItemKind::Text) => "text".into(),
+                Some(CompletionItemKind::Method) => "method".into(),
+                Some(CompletionItemKind::Function) => "function".into(),
+                Some(CompletionItemKind::Constructor) => "constructor".into(),
+                Some(CompletionItemKind::Field) => "field".into(),
+                Some(CompletionItemKind::Variable) => "variable".into(),
+                Some(CompletionItemKind::Class) => "class".into(),
+                Some(CompletionItemKind::Interface) => "interface".into(),
+                Some(CompletionItemKind::Module) => "module".into(),
+                Some(CompletionItemKind::Property) => "property".into(),
+                Some(CompletionItemKind::Unit) => "unit".into(),
+                Some(CompletionItemKind::Value) => "value".into(),
+                Some(CompletionItemKind::Enum) => "enum".into(),
+                Some(CompletionItemKind::Keyword) => "keyword".into(),
+                Some(CompletionItemKind::Snippet) => "snippet".into(),
+                Some(CompletionItemKind::Color) => item
                     .documentation
                     .as_ref()
                     .and_then(|docs| {
                         let text = match docs {
-                            lsp::Documentation::String(text) => text,
-                            lsp::Documentation::MarkupContent(lsp::MarkupContent {
-                                value, ..
-                            }) => value,
+                            Documentation::String(text) => text,
+                            Documentation::MarkupContent(MarkupContent { value, .. }) => value,
                         };
                         // Language servers which send Color completion items tend to include a 6
                         // digit hex code at the end for the color. The extra 1 digit is for the '#'
@@ -83,17 +85,17 @@ impl menu::Item for CompletionItem {
                             Span::styled("■", Style::default().fg(color)),
                         ])
                     }),
-                Some(lsp::CompletionItemKind::FILE) => "file".into(),
-                Some(lsp::CompletionItemKind::REFERENCE) => "reference".into(),
-                Some(lsp::CompletionItemKind::FOLDER) => "folder".into(),
-                Some(lsp::CompletionItemKind::ENUM_MEMBER) => "enum_member".into(),
-                Some(lsp::CompletionItemKind::CONSTANT) => "constant".into(),
-                Some(lsp::CompletionItemKind::STRUCT) => "struct".into(),
-                Some(lsp::CompletionItemKind::EVENT) => "event".into(),
-                Some(lsp::CompletionItemKind::OPERATOR) => "operator".into(),
-                Some(lsp::CompletionItemKind::TYPE_PARAMETER) => "type_param".into(),
+                Some(CompletionItemKind::File) => "file".into(),
+                Some(CompletionItemKind::Reference) => "reference".into(),
+                Some(CompletionItemKind::Folder) => "folder".into(),
+                Some(CompletionItemKind::EnumMember) => "enum_member".into(),
+                Some(CompletionItemKind::Constant) => "constant".into(),
+                Some(CompletionItemKind::Struct) => "struct".into(),
+                Some(CompletionItemKind::Event) => "event".into(),
+                Some(CompletionItemKind::Operator) => "operator".into(),
+                Some(CompletionItemKind::TypeParameter) => "type_param".into(),
                 Some(kind) => {
-                    log::error!("Received unknown completion item kind: {:?}", kind);
+                    error!("Received unknown completion item kind: {:?}", kind);
                     "".into()
                 }
                 None => "".into(),
@@ -221,7 +223,7 @@ impl Completion {
                             // resolve item if not yet resolved
                             if !item.resolved {
                                 if let Some(resolved_item) = Self::resolve_completion_item(
-                                    language_server,
+                                    &language_server,
                                     item.item.clone(),
                                 ) {
                                     item.item = resolved_item;
@@ -295,8 +297,8 @@ impl Completion {
                             doc.apply(&transaction, view.id);
                         }
                     }
-                    if let Some((command, server_id)) = command {
-                        editor.execute_lsp_command(command, server_id);
+                    if let Some((command, language_server_id)) = command {
+                        editor.execute_lsp_command(language_server_id, command);
                     }
                     // we could have just inserted a trigger char (like a `crate::` completion for rust
                     // so we want to retrigger immediately when accepting a completion.
@@ -404,24 +406,26 @@ impl Completion {
     /// Synchronously resolve the given completion item. This is used when
     /// accepting a completion.
     fn resolve_completion_item(
-        language_server: &helix_lsp::Client,
-        completion_item: lsp::CompletionItem,
-    ) -> Option<lsp::CompletionItem> {
+        language_server: &LanguageServer,
+        completion_item: lsp::types::CompletionItem,
+    ) -> Option<lsp::types::CompletionItem> {
         if !matches!(
             language_server.capabilities().completion_provider,
-            Some(lsp::CompletionOptions {
+            Some(lsp::types::CompletionOptions {
                 resolve_provider: Some(true),
                 ..
             })
         ) {
             return None;
         }
-        let future = language_server.resolve_completion_item(&completion_item);
-        let response = helix_lsp::block_on(future);
+
+        let future = language_server.resolve_completion_item(completion_item);
+        let response = lsp::block_on(future);
+
         match response {
             Ok(item) => Some(item),
             Err(err) => {
-                log::error!("Failed to resolve completion item: {}", err);
+                error!("Failed to resolve completion item: {}", err);
                 None
             }
         }
@@ -523,26 +527,33 @@ impl Component for Completion {
 
         let mut markdown_doc = match option {
             CompletionItem::Lsp(option) => match &option.item.documentation {
-                Some(lsp::Documentation::String(contents))
-                | Some(lsp::Documentation::MarkupContent(lsp::MarkupContent {
-                    kind: lsp::MarkupKind::PlainText,
-                    value: contents,
-                })) => {
+                Some(
+                    Documentation::String(contents)
+                    | Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::PlainText,
+                        value: contents,
+                    }),
+                ) => {
                     // TODO: convert to wrapped text
-                    markdowned(language, option.item.detail.as_deref(), Some(contents))
+                    markdowned(language, option.item.detail.as_deref(), Some(&contents))
                 }
-                Some(lsp::Documentation::MarkupContent(lsp::MarkupContent {
-                    kind: lsp::MarkupKind::Markdown,
+                Some(Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
                     value: contents,
                 })) => {
                     // TODO: set language based on doc scope
-                    markdowned(language, option.item.detail.as_deref(), Some(contents))
+                    markdowned(language, option.item.detail.as_deref(), Some(&contents))
                 }
                 None if option.item.detail.is_some() => {
                     // TODO: set language based on doc scope
                     markdowned(language, option.item.detail.as_deref(), None)
                 }
                 None => return,
+                // TODO: check this is correct.
+                Some(Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Custom(_),
+                    value: contents,
+                })) => markdowned(language, option.item.detail.as_deref(), Some(&contents)),
             },
             CompletionItem::Other(option) => {
                 let Some(doc) = option.documentation.as_deref() else {
@@ -604,7 +615,7 @@ impl Component for Completion {
 fn lsp_item_to_transaction(
     doc: &Document,
     view_id: ViewId,
-    item: &lsp::CompletionItem,
+    item: &lsp::types::CompletionItem,
     offset_encoding: OffsetEncoding,
     trigger_offset: usize,
     replace_mode: bool,
@@ -615,14 +626,14 @@ fn lsp_item_to_transaction(
 
     let (edit_offset, new_text) = if let Some(edit) = &item.text_edit {
         let edit = match edit {
-            lsp::CompletionTextEdit::Edit(edit) => edit.clone(),
-            lsp::CompletionTextEdit::InsertAndReplace(item) => {
+            CompletionItemTextEdit::TextEdit(edit) => edit.clone(),
+            CompletionItemTextEdit::InsertReplaceEdit(item) => {
                 let range = if replace_mode {
                     item.replace
                 } else {
                     item.insert
                 };
-                lsp::TextEdit::new(range, item.new_text.clone())
+                TextEdit::new(range, item.new_text.clone())
             }
         };
 
@@ -647,14 +658,14 @@ fn lsp_item_to_transaction(
         (None, new_text)
     };
 
-    if matches!(item.kind, Some(lsp::CompletionItemKind::SNIPPET))
+    if matches!(item.kind, Some(lsp::types::CompletionItemKind::Snippet))
         || matches!(
             item.insert_text_format,
-            Some(lsp::InsertTextFormat::SNIPPET)
+            Some(lsp::types::InsertTextFormat::Snippet)
         )
     {
         let Ok(snippet) = Snippet::parse(&new_text) else {
-            log::error!("Failed to parse snippet: {new_text:?}",);
+            error!("Failed to parse snippet: {new_text}",);
             return (Transaction::new(doc.text()), None);
         };
         let (transaction, snippet) = util::generate_transaction_from_snippet(

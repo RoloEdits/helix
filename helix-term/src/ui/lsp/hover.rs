@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use helix_core::syntax;
-use helix_lsp::lsp;
 use helix_view::graphics::{Margin, Rect, Style};
 use helix_view::input::Event;
 use tui::buffer::Buffer;
@@ -22,7 +21,7 @@ impl Hover {
     pub const ID: &'static str = "hover";
 
     pub fn new(
-        hovers: Vec<(String, lsp::Hover)>,
+        hovers: Vec<(String, lsp::types::Hover)>,
         config_loader: Arc<ArcSwap<syntax::Loader>>,
     ) -> Self {
         let n_hovers = hovers.len();
@@ -158,11 +157,12 @@ impl Component for Hover {
     }
 }
 
-fn hover_contents_to_string(contents: lsp::HoverContents) -> String {
-    fn marked_string_to_markdown(contents: lsp::MarkedString) -> String {
+#[expect(deprecated)]
+fn hover_contents_to_string(contents: lsp::types::Contents) -> String {
+    fn marked_string_to_markdown(contents: lsp::types::MarkedString) -> String {
         match contents {
-            lsp::MarkedString::String(contents) => contents,
-            lsp::MarkedString::LanguageString(string) => {
+            lsp::types::MarkedString::String(contents) => contents,
+            lsp::types::MarkedString::MarkedStringWithLanguage(string) => {
                 if string.language == "markdown" {
                     string.value
                 } else {
@@ -171,13 +171,14 @@ fn hover_contents_to_string(contents: lsp::HoverContents) -> String {
             }
         }
     }
+
     match contents {
-        lsp::HoverContents::Scalar(contents) => marked_string_to_markdown(contents),
-        lsp::HoverContents::Array(contents) => contents
+        lsp::types::Contents::MarkedString(contents) => marked_string_to_markdown(contents),
+        lsp::types::Contents::MarkedStringList(contents) => contents
             .into_iter()
             .map(marked_string_to_markdown)
             .collect::<Vec<_>>()
             .join("\n\n"),
-        lsp::HoverContents::Markup(contents) => contents.value,
+        lsp::types::Contents::MarkupContent(contents) => contents.value,
     }
 }

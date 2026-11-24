@@ -10,11 +10,12 @@ use helix_core::command_line::{Args, Flag, Signature, Token, TokenKind};
 use helix_core::fuzzy::fuzzy_match;
 use helix_core::indent::MAX_INDENT;
 use helix_core::line_ending;
-use helix_stdx::path::home_dir;
 use helix_view::document::{read_to_string, DEFAULT_LANGUAGE_NAME};
 use helix_view::editor::{CloseError, ConfigEvent};
 use helix_view::expansion;
 use serde_json::Value;
+use stdx::path::home_dir;
+use stdx::rope::RopeSliceExt as _;
 use ui::completers::{self, Completer};
 
 #[derive(Clone)]
@@ -148,7 +149,7 @@ fn open(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
 fn open_impl(cx: &mut compositor::Context, args: Args, action: Action) -> anyhow::Result<()> {
     for arg in args {
         let (path, pos) = crate::args::parse_file(&arg);
-        let path = helix_stdx::path::expand_tilde(path);
+        let path = stdx::path::expand_tilde(path);
         // If the path is a directory, open a file picker on that directory and update the status
         // message
         if let Ok(true) = std::fs::canonicalize(&path).map(|p| p.is_dir()) {
@@ -1309,7 +1310,7 @@ fn show_clipboard_provider(
 fn parse_first_arg_as_dir(args: &Args, last_cwd: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     match args.first().map(AsRef::as_ref) {
         Some("-") => last_cwd.ok_or_else(|| anyhow!("No previous working directory")),
-        Some(path) => Ok(helix_stdx::path::expand_tilde(Path::new(path)).into_owned()),
+        Some(path) => Ok(stdx::path::expand_tilde(Path::new(path)).into_owned()),
         None => Ok(home_dir()?),
     }
 }
@@ -1326,7 +1327,7 @@ fn apply_directory_change(cx: &mut compositor::Context, dir: &Path) -> anyhow::R
 
     cx.editor.set_status(format!(
         "Current working directory is now {}",
-        helix_stdx::env::current_working_dir().display()
+        stdx::env::current_working_dir().display()
     ));
 
     Ok(())
@@ -1388,7 +1389,7 @@ fn push_directory(
 
     cx.editor
         .dir_stack
-        .push_front(helix_stdx::env::current_working_dir());
+        .push_front(stdx::env::current_working_dir());
 
     change_current_directory(cx, args, event)
 }
@@ -1420,7 +1421,7 @@ fn show_current_directory(
         return Ok(());
     }
 
-    let cwd = helix_stdx::env::current_working_dir();
+    let cwd = stdx::env::current_working_dir();
     let message = format!("Current working directory is {}", cwd.display());
 
     if cwd.exists() {
@@ -1691,6 +1692,7 @@ fn lsp_workspace_command(
     }
 
     let doc = doc!(cx.editor);
+
     let ls_id_commands = doc
         .language_servers_with_feature(LanguageServerFeature::WorkspaceCommand)
         .flat_map(|ls| {
@@ -1706,37 +1708,43 @@ fn lsp_workspace_command(
             .map(|(ls_id, command)| {
                 (
                     ls_id,
-                    helix_lsp::lsp::Command {
+                    ::lsp::types::Command {
                         title: command.clone(),
                         command: command.clone(),
                         arguments: None,
+                        tooltip: None,
                     },
                 )
             })
             .collect::<Vec<_>>();
+
         let callback = async move {
             let call: job::Callback = Callback::EditorCompositor(Box::new(
                 move |_editor: &mut Editor, compositor: &mut Compositor| {
                     let columns = [ui::PickerColumn::new(
                         "title",
-                        |(_ls_id, command): &(_, helix_lsp::lsp::Command), _| {
+                        |(_ls_id, command): &(_, ::lsp::types::Command), _| {
                             command.title.as_str().into()
                         },
                     )];
+
                     let picker = ui::Picker::new(
                         columns,
                         0,
                         commands,
                         (),
-                        move |cx, (ls_id, command), _action| {
-                            cx.editor.execute_lsp_command(command.clone(), *ls_id);
+                        move |cx, (language_server_id, command), _action| {
+                            cx.editor
+                                .execute_lsp_command(*language_server_id, command.clone());
                         },
                     );
+
                     compositor.push(Box::new(overlaid(picker)))
                 },
             ));
             Ok(call)
         };
+
         cx.jobs.callback(callback);
     } else {
         let command = args[0].to_string();
@@ -1745,25 +1753,25 @@ fn lsp_workspace_command(
             .collect();
 
         match matches.as_slice() {
-            [(ls_id, _command)] => {
+            [(language_server_id, _command)] => {
                 let arguments = args
                     .get(1)
+                    // TODO: Check if this is the same.
                     .map(|rest| {
-                        serde_json::Deserializer::from_str(rest)
-                            .into_iter()
-                            .collect::<Result<Vec<Value>, _>>()
+                        sonic_rs::from_str::<Vec<sonic_rs::Value>>(rest)
                             .map_err(|err| anyhow!("failed to parse arguments: {err}"))
                     })
                     .transpose()?
                     .filter(|args| !args.is_empty());
 
                 cx.editor.execute_lsp_command(
-                    helix_lsp::lsp::Command {
+                    *language_server_id,
+                    ::lsp::types::Command {
                         title: command.clone(),
                         arguments,
                         command,
+                        tooltip: None,
                     },
-                    *ls_id,
                 );
             }
             [] => {
@@ -1827,8 +1835,7 @@ fn lsp_restart(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> 
         {
             // Ignore the executable-not-found error unless the server was explicitly requested
             // in the arguments.
-            Err(helix_lsp::Error::ExecutableNotFound(_))
-                if !args.iter().any(|arg| arg == server) => {}
+            Err(::lsp::Error::ExecutableNotFound(_)) if !args.iter().any(|arg| arg == server) => {}
             Err(err) => errors.push(err.to_string()),
             _ => (),
         }
@@ -2118,7 +2125,6 @@ fn debug_eval(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
         };
 
         // TODO: support no frame_id
-
         let Some(frame_id) = debugger
             .stack_frames
             .get(&thread_id)
@@ -2127,7 +2133,9 @@ fn debug_eval(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
         else {
             bail!("No stack frame {frame} for thread {thread_id}");
         };
-        let response = helix_lsp::block_on(debugger.eval(args.join(" "), Some(frame_id)))?;
+
+        let response = ::lsp::block_on(debugger.eval(args.join(" "), Some(frame_id)))?;
+
         cx.editor.set_status(response.result);
     }
     Ok(())
@@ -2844,7 +2852,7 @@ fn move_buffer_impl(
         .context("Scratch buffer cannot be moved. Use :write instead")?;
 
     // A bare file name has an empty parent, and `~` has to be expanded before it is checked.
-    let new_path = helix_stdx::path::canonicalize(new_path);
+    let new_path = stdx::path::canonicalize(new_path);
     // if new_path is a directory, append the original file name
     // to move the file into that directory.
     let new_path = old_path
@@ -2931,7 +2939,7 @@ fn read(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
     let (view, doc) = current!(cx.editor);
 
     let filename = args.first().unwrap();
-    let path = helix_stdx::path::expand_tilde(PathBuf::from(filename.to_string()));
+    let path = stdx::path::expand_tilde(PathBuf::from(filename.to_string()));
 
     ensure!(
         path.exists() && path.is_file(),

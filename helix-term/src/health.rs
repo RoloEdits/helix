@@ -222,7 +222,7 @@ fn languages(selection: Option<HashSet<String>>) -> std::io::Result<()> {
         .sort_unstable_by_key(|l| l.language_id.clone());
 
     let check_binary_with_name = |cmd: Option<(&str, &str)>| match cmd {
-        Some((name, cmd)) => match helix_stdx::env::which(cmd) {
+        Some((name, cmd)) => match stdx::env::which(cmd) {
             Ok(_) => color(fit(&format!("✓ {}", name)), ColorSpec::BRIGHT_GREEN),
             Err(_) => color(fit(&format!("✘ {}", name)), ColorSpec::BRIGHT_RED),
         },
@@ -395,7 +395,7 @@ fn probe_protocols<'a, I: Iterator<Item = (&'a str, &'a str)> + 'a>(
     writeln!(stdout)?;
 
     for (name, cmd) in server_cmds {
-        let (diag, icon) = match helix_stdx::env::which(cmd) {
+        let (diag, icon) = match stdx::env::which(cmd) {
             Ok(path) => (path.display().to_string().green(), "✓".green()),
             Err(_) => (format!("'{}' not found in $PATH", cmd).red(), "✘".red()),
         };
@@ -417,7 +417,7 @@ fn probe_protocol(protocol_name: &str, server_cmd: Option<String>) -> std::io::R
     };
     writeln!(stdout)?;
 
-    let (diag, icon) = match helix_stdx::env::which(&cmd) {
+    let (diag, icon) = match stdx::env::which(&cmd) {
         Ok(path) => (path.display().to_string().green(), "✓".green()),
         Err(_) => (format!("'{}' not found in $PATH", cmd).red(), "✘".red()),
     };

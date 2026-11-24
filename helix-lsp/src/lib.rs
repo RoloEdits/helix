@@ -1,24 +1,20 @@
 mod client;
+mod connection;
 pub mod file_event;
 mod file_operations;
 pub mod jsonrpc;
-mod transport;
 
 use arc_swap::ArcSwap;
-pub use client::Client;
+pub use client::LanguageServer;
 pub use futures_executor::block_on;
-pub use helix_lsp_types as lsp;
-pub use jsonrpc::Call;
-use log::warn;
-pub use lsp::{Position, Url};
+use log::info;
+pub use types;
 
 use futures_util::stream::select_all::SelectAll;
-use helix_core::syntax::config::{
-    LanguageConfiguration, LanguageServerConfiguration, LanguageServerFeatures, RootMarkers,
-};
-use helix_stdx::path;
+use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeatures, RootMarkers};
 use slotmap::SlotMap;
-use tokio::sync::mpsc::UnboundedReceiver;
+use stdx::path;
+use types::{ProgressToken, WorkDoneProgressBegin, WorkDoneProgressReport};
 
 use std::{
     collections::HashMap,
@@ -33,6 +29,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 pub type LanguageServerName = String;
 pub use helix_core::diagnostic::LanguageServerId;
+
+use crate::jsonrpc::Message;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -49,15 +47,9 @@ pub enum Error {
     #[error("Unhandled")]
     Unhandled,
     #[error(transparent)]
-    ExecutableNotFound(#[from] helix_stdx::env::ExecutableNotFoundError),
+    ExecutableNotFound(#[from] stdx::env::ExecutableNotFoundError),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(value: serde_json::Error) -> Self {
-        Self::Parse(Box::new(value))
-    }
 }
 
 impl From<sonic_rs::Error> for Error {
@@ -70,82 +62,88 @@ impl From<sonic_rs::Error> for Error {
 pub enum OffsetEncoding {
     /// UTF-8 code units aka bytes
     Utf8,
-    /// UTF-32 code units aka chars
-    Utf32,
     /// UTF-16 code units
     #[default]
     Utf16,
+    /// UTF-32 code units aka chars
+    Utf32,
 }
 
 pub mod util {
     use super::*;
     use helix_core::line_ending::{line_end_byte_index, line_end_char_index};
     use helix_core::snippets::{RenderedSnippet, Snippet, SnippetRenderCtx};
-    use helix_core::{chars, RopeSlice};
-    use helix_core::{diagnostic::NumberOrString, Range, Rope, Selection, Tendril, Transaction};
+    use helix_core::{Range, Rope, Selection, Tendril, Transaction, diagnostic::NumberOrString};
+    use helix_core::{RopeSlice, chars};
+    use log::{error, warn};
+    use types::{Code, Message};
 
+    // TODO: Can remove?
     /// Converts a diagnostic in the document to [`lsp::Diagnostic`].
     ///
+    /// # Panics
+    ///
     /// Panics when [`pos_to_lsp_pos`] would for an invalid range on the diagnostic.
+    #[inline]
+    #[must_use]
     pub fn diagnostic_to_lsp_diagnostic(
         doc: &Rope,
         diag: &helix_core::diagnostic::Diagnostic,
         offset_encoding: OffsetEncoding,
-    ) -> lsp::Diagnostic {
+    ) -> types::Diagnostic {
         use helix_core::diagnostic::Severity::*;
 
         let range = Range::new(diag.range.start, diag.range.end);
+
         let severity = diag.severity.map(|s| match s {
-            Hint => lsp::DiagnosticSeverity::HINT,
-            Info => lsp::DiagnosticSeverity::INFORMATION,
-            Warning => lsp::DiagnosticSeverity::WARNING,
-            Error => lsp::DiagnosticSeverity::ERROR,
+            Hint => types::DiagnosticSeverity::Hint,
+            Info => types::DiagnosticSeverity::Information,
+            Warning => types::DiagnosticSeverity::Warning,
+            Error => types::DiagnosticSeverity::Error,
         });
 
         let code = match diag.code.clone() {
             Some(x) => match x {
-                NumberOrString::Number(x) => Some(lsp::NumberOrString::Number(x)),
-                NumberOrString::String(x) => Some(lsp::NumberOrString::String(x)),
+                NumberOrString::Number(x) => Some(Code::Int(x)),
+                NumberOrString::String(x) => Some(Code::String(x)),
             },
             None => None,
         };
 
-        let new_tags: Vec<_> = diag
+        let tags: Vec<_> = diag
             .tags
             .iter()
             .map(|tag| match tag {
                 helix_core::diagnostic::DiagnosticTag::Unnecessary => {
-                    lsp::DiagnosticTag::UNNECESSARY
+                    types::DiagnosticTag::Unnecessary
                 }
-                helix_core::diagnostic::DiagnosticTag::Deprecated => lsp::DiagnosticTag::DEPRECATED,
+                helix_core::diagnostic::DiagnosticTag::Deprecated => {
+                    types::DiagnosticTag::Deprecated
+                }
             })
             .collect();
 
-        let tags = if !new_tags.is_empty() {
-            Some(new_tags)
-        } else {
-            None
-        };
+        let tags = if !tags.is_empty() { Some(tags) } else { None };
 
-        lsp::Diagnostic {
+        types::Diagnostic {
             range: range_to_lsp_range(doc, range, offset_encoding),
             severity,
             code,
             source: diag.source.clone(),
-            message: diag.message.to_owned(),
+            message: Message::String(diag.message.clone()),
             related_information: None,
             tags,
-            data: diag.data.to_owned(),
+            data: diag.data.clone(),
             ..Default::default()
         }
     }
 
     /// Converts [`lsp::Position`] to a position in the document.
     ///
-    /// Returns `None` if position.line is out of bounds or an overflow occurs
+    /// Returns `None` if `position.line` is out of bounds or an overflow occurs
     pub fn lsp_pos_to_pos(
         doc: &Rope,
-        pos: lsp::Position,
+        pos: types::Position,
         offset_encoding: OffsetEncoding,
     ) -> Option<usize> {
         let pos_line = pos.line as usize;
@@ -153,11 +151,11 @@ pub mod util {
             // If it extends past the end, truncate it to the end. This is because the
             // way the LSP describes the range including the last newline is by
             // specifying a line number after what we would call the last line.
-            log::warn!("LSP position {pos:?} out of range assuming EOF");
+            warn!("LSP position {pos:?} out of range assuming EOF");
             return Some(doc.len_chars());
         }
 
-        // We need to be careful here to fully comply ith the LSP spec.
+        // We need to be careful here to fully comply with the LSP spec.
         // Two relevant quotes from the spec:
         //
         // https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#position
@@ -203,7 +201,8 @@ pub mod util {
             }
         };
 
-        // The LSP spec demands that the offset is capped to the end of the line
+        // COMPLIANCE:
+        // The LSP spec demands that the offset is capped to the end of the line.
         let pos = line
             .start
             .checked_add(pos.character as usize)
@@ -217,64 +216,69 @@ pub mod util {
         }
     }
 
-    /// Converts position in the document to [`lsp::Position`].
+    /// Converts position in the document to [`types::Position`].
     ///
     /// Panics when `pos` is out of `doc` bounds or operation overflows.
+    #[inline]
+    #[must_use]
     pub fn pos_to_lsp_pos(
         doc: &Rope,
         pos: usize,
         offset_encoding: OffsetEncoding,
-    ) -> lsp::Position {
+    ) -> types::Position {
         match offset_encoding {
             OffsetEncoding::Utf8 => {
                 let line = doc.char_to_line(pos);
                 let line_start = doc.line_to_byte(line);
                 let col = doc.char_to_byte(pos) - line_start;
-
-                lsp::Position::new(line as u32, col as u32)
+                types::Position::new(line as u32, col as u32)
             }
             OffsetEncoding::Utf16 => {
                 let line = doc.char_to_line(pos);
                 let line_start = doc.char_to_utf16_cu(doc.line_to_char(line));
                 let col = doc.char_to_utf16_cu(pos) - line_start;
-
-                lsp::Position::new(line as u32, col as u32)
+                types::Position::new(line as u32, col as u32)
             }
             OffsetEncoding::Utf32 => {
                 let line = doc.char_to_line(pos);
                 let line_start = doc.line_to_char(line);
                 let col = pos - line_start;
-
-                lsp::Position::new(line as u32, col as u32)
+                types::Position::new(line as u32, col as u32)
             }
         }
     }
 
-    /// Converts a range in the document to [`lsp::Range`].
+    /// Converts a range in the document to [`types::Range`].
+    #[inline]
+    #[must_use]
     pub fn range_to_lsp_range(
         doc: &Rope,
         range: Range,
         offset_encoding: OffsetEncoding,
-    ) -> lsp::Range {
+    ) -> types::Range {
         let start = pos_to_lsp_pos(doc, range.from(), offset_encoding);
         let end = pos_to_lsp_pos(doc, range.to(), offset_encoding);
 
-        lsp::Range::new(start, end)
+        types::Range::new(start, end)
     }
 
+    #[inline]
+    #[must_use]
     pub fn lsp_range_to_range(
         doc: &Rope,
-        mut range: lsp::Range,
+        mut range: types::Range,
         offset_encoding: OffsetEncoding,
     ) -> Option<Range> {
-        // This is sort of an edgecase. It's not clear from the spec how to deal with
-        // ranges where end < start. They don't make much sense but vscode simply caps start to end
-        // and because it's not specified quite a few LS rely on this as a result (for example the TS server)
+        // TRICKY: This is sort of an edge-case.
+        //
+        // It's not clear from the spec how to deal with ranges where end < start.
+        // They don't make much sense but vscode simply caps start to end and because
+        // it's not specified quite a few LS rely on this as a result (for example the TS server)
         if range.start > range.end {
-            log::error!(
+            std::hint::cold_path();
+            error!(
                 "Invalid LSP range start {:?} > end {:?}, using an empty range at the end instead",
-                range.start,
-                range.end
+                range.start, range.end
             );
             range.start = range.end;
         }
@@ -303,6 +307,7 @@ pub mod util {
         }
         (start, end)
     }
+
     fn completion_range(
         text: RopeSlice,
         edit_offset: Option<(i128, i128)>,
@@ -408,9 +413,10 @@ pub mod util {
         (transaction, snippet)
     }
 
+    #[inline]
     pub fn generate_transaction_from_edits(
         doc: &Rope,
-        mut edits: Vec<lsp::TextEdit>,
+        mut edits: Vec<types::TextEdit>,
         offset_encoding: OffsetEncoding,
     ) -> Transaction {
         // Sort edits, since some LSPs (Omnisharp) send them in reverse order. Sorting on the end too
@@ -439,7 +445,7 @@ pub mod util {
         // resolve the edits here and drop any that overlap an earlier one (or
         // fail to map), instead of feeding an overlap into `from_changes` and
         // panicking. This matches the overlap policy of `Transaction::delete`.
-        // See issue #15514 / AUDIT-044/045.
+        // See: issue #15514 / AUDIT-044/045.
         let mut last_end = 0;
         let mut changes: Vec<(usize, usize, Option<helix_core::Tendril>)> =
             Vec::with_capacity(edits.len());
@@ -452,14 +458,12 @@ pub mod util {
             };
 
             if start > end {
-                log::error!("Invalid LSP text edit start {start:?} > end {end:?}, discarding");
+                error!("Invalid LSP text edit start {start:?} > end {end:?}, discarding");
                 continue;
             }
 
             if start < last_end {
-                log::error!(
-                    "Overlapping LSP text edit {start}..{end} (after {last_end}), discarding"
-                );
+                error!("Overlapping LSP text edit {start}..{end} (after {last_end}), discarding");
                 continue;
             }
             last_end = end;
@@ -478,116 +482,16 @@ pub mod util {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
-pub enum MethodCall {
-    WorkDoneProgressCreate(lsp::WorkDoneProgressCreateParams),
-    ApplyWorkspaceEdit(lsp::ApplyWorkspaceEditParams),
-    WorkspaceFolders,
-    WorkspaceConfiguration(lsp::ConfigurationParams),
-    RegisterCapability(lsp::RegistrationParams),
-    UnregisterCapability(lsp::UnregistrationParams),
-    ShowDocument(lsp::ShowDocumentParams),
-    WorkspaceDiagnosticRefresh,
-    ShowMessageRequest(lsp::ShowMessageRequestParams),
-}
-
-impl MethodCall {
-    pub fn parse(method: &str, params: jsonrpc::Params) -> Result<MethodCall> {
-        use lsp::request::Request;
-        let request = match method {
-            lsp::request::WorkDoneProgressCreate::METHOD => {
-                let params: lsp::WorkDoneProgressCreateParams = params.parse()?;
-                Self::WorkDoneProgressCreate(params)
-            }
-            lsp::request::ApplyWorkspaceEdit::METHOD => {
-                let params: lsp::ApplyWorkspaceEditParams = params.parse()?;
-                Self::ApplyWorkspaceEdit(params)
-            }
-            lsp::request::WorkspaceFoldersRequest::METHOD => Self::WorkspaceFolders,
-            lsp::request::WorkspaceConfiguration::METHOD => {
-                let params: lsp::ConfigurationParams = params.parse()?;
-                Self::WorkspaceConfiguration(params)
-            }
-            lsp::request::RegisterCapability::METHOD => {
-                let params: lsp::RegistrationParams = params.parse()?;
-                Self::RegisterCapability(params)
-            }
-            lsp::request::UnregisterCapability::METHOD => {
-                let params: lsp::UnregistrationParams = params.parse()?;
-                Self::UnregisterCapability(params)
-            }
-            lsp::request::ShowDocument::METHOD => {
-                let params: lsp::ShowDocumentParams = params.parse()?;
-                Self::ShowDocument(params)
-            }
-            lsp::request::WorkspaceDiagnosticRefresh::METHOD => Self::WorkspaceDiagnosticRefresh,
-            lsp::request::ShowMessageRequest::METHOD => {
-                let params: lsp::ShowMessageRequestParams = params.parse()?;
-                Self::ShowMessageRequest(params)
-            }
-            _ => {
-                return Err(Error::Unhandled);
-            }
-        };
-        Ok(request)
-    }
-}
-
-#[derive(Debug, PartialEq, Clone)]
-pub enum Notification {
-    // we inject this notification to signal the LSP is ready
-    Initialized,
-    // and this notification to signal that the LSP exited
-    Exit,
-    PublishDiagnostics(lsp::PublishDiagnosticsParams),
-    ShowMessage(lsp::ShowMessageParams),
-    LogMessage(lsp::LogMessageParams),
-    ProgressMessage(lsp::ProgressParams),
-}
-
-impl Notification {
-    pub fn parse(method: &str, params: jsonrpc::Params) -> Result<Notification> {
-        use lsp::notification::Notification as _;
-
-        let notification = match method {
-            lsp::notification::Initialized::METHOD => Self::Initialized,
-            lsp::notification::Exit::METHOD => Self::Exit,
-            lsp::notification::PublishDiagnostics::METHOD => {
-                let params: lsp::PublishDiagnosticsParams = params.parse()?;
-                Self::PublishDiagnostics(params)
-            }
-
-            lsp::notification::ShowMessage::METHOD => {
-                let params: lsp::ShowMessageParams = params.parse()?;
-                Self::ShowMessage(params)
-            }
-            lsp::notification::LogMessage::METHOD => {
-                let params: lsp::LogMessageParams = params.parse()?;
-                Self::LogMessage(params)
-            }
-            lsp::notification::Progress::METHOD => {
-                let params: lsp::ProgressParams = params.parse()?;
-                Self::ProgressMessage(params)
-            }
-            _ => {
-                return Err(Error::Unhandled);
-            }
-        };
-
-        Ok(notification)
-    }
-}
-
 #[derive(Debug)]
-pub struct Registry {
-    inner: SlotMap<LanguageServerId, Arc<Client>>,
-    inner_by_name: HashMap<LanguageServerName, Vec<Arc<Client>>>,
+pub struct LanguageServerRegistry {
+    inner: SlotMap<LanguageServerId, Arc<LanguageServer>>,
+    inner_by_name: HashMap<LanguageServerName, Vec<Arc<LanguageServer>>>,
     syn_loader: Arc<ArcSwap<helix_core::syntax::Loader>>,
-    pub incoming: SelectAll<UnboundedReceiverStream<(LanguageServerId, Call)>>,
+    pub incoming: SelectAll<UnboundedReceiverStream<(LanguageServerId, Message)>>,
     pub file_event_handler: file_event::Handler,
 }
 
-impl Registry {
+impl LanguageServerRegistry {
     pub fn new(syn_loader: Arc<ArcSwap<helix_core::syntax::Loader>>) -> Self {
         Self {
             inner: SlotMap::with_key(),
@@ -598,8 +502,10 @@ impl Registry {
         }
     }
 
-    pub fn get_by_id(&self, id: LanguageServerId) -> Option<&Arc<Client>> {
-        self.inner.get(id)
+    pub fn get_by_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
+        self.inner
+            .get(id)
+            .map(|language_server| language_server.clone())
     }
 
     pub fn remove_by_id(&mut self, id: LanguageServerId) {
@@ -618,35 +524,44 @@ impl Registry {
         }
     }
 
-    fn start_client(
+    fn start(
         &mut self,
         name: String,
-        ls_config: &LanguageConfiguration,
-        doc_path: Option<&std::path::Path>,
+        language_config: &LanguageConfiguration,
+        doc_path: Option<&Path>,
         root_dirs: &[PathBuf],
         enable_snippets: bool,
-    ) -> Result<Arc<Client>, StartupError> {
-        let syn_loader = self.syn_loader.load();
-        let config = syn_loader
+    ) -> Result<Arc<LanguageServer>, StartupError> {
+        let registry = self;
+        let loader = registry.syn_loader.load();
+
+        let language_server_config = loader
             .language_server_configs()
             .get(&name)
             .ok_or_else(|| anyhow::anyhow!("Language server '{name}' not defined"))?;
-        let id = self.inner.try_insert_with_key(|id| {
-            start_client(
+
+        let id = registry.inner.try_insert_with_key(|id| {
+            let (language_server, from_language_server) = LanguageServer::start(
                 id,
                 name,
-                ls_config,
-                config,
+                language_config,
+                language_server_config,
                 doc_path,
                 root_dirs,
-                enable_snippets,
-            )
-            .map(|client| {
-                self.incoming.push(UnboundedReceiverStream::new(client.1));
-                client.0
-            })
+            )?;
+
+            // TODO: Timeout? Do we just trust that a language server can initialize no issue?
+            // Initialize the client.
+            language_server.initialize(enable_snippets);
+
+            registry
+                .incoming
+                .push(UnboundedReceiverStream::new(from_language_server));
+
+            Ok::<Arc<LanguageServer>, StartupError>(language_server)
         })?;
-        Ok(self.inner[id].clone())
+
+        Ok(registry.inner[id].clone())
     }
 
     /// If this method is called, all documents that have a reference to the language server have to refresh their language servers,
@@ -655,37 +570,45 @@ impl Registry {
         &mut self,
         name: &str,
         language_config: &LanguageConfiguration,
-        doc_path: Option<&std::path::Path>,
+        doc_path: Option<&Path>,
         root_dirs: &[PathBuf],
         enable_snippets: bool,
-    ) -> Option<Result<Arc<Client>>> {
-        if let Some(old_clients) = self.inner_by_name.remove(name) {
-            if old_clients.is_empty() {
-                log::info!("restarting client for '{name}' which was manually stopped");
+    ) -> Option<Result<Arc<LanguageServer>>> {
+        let registry = self;
+
+        if let Some(old_language_servers) = registry.inner_by_name.remove(name) {
+            if old_language_servers.is_empty() {
+                info!("restarting client for '{name}' which was manually stopped");
             } else {
-                log::info!("stopping existing clients for '{name}'");
+                info!("stopping existing clients for '{name}'");
             }
-            for old_client in old_clients {
-                self.file_event_handler.remove_client(old_client.id());
-                self.inner.remove(old_client.id());
-                old_client.force_shutdown();
+
+            for old_language_server in old_language_servers {
+                registry
+                    .file_event_handler
+                    .remove_client(old_language_server.id());
+                registry.inner.remove(old_language_server.id());
+                old_language_server.force_shutdown();
             }
         }
-        let client = match self.start_client(
+
+        match registry.start(
             name.to_string(),
             language_config,
             doc_path,
             root_dirs,
             enable_snippets,
         ) {
-            Ok(client) => client,
-            Err(StartupError::NoRequiredRootFound) => return None,
-            Err(StartupError::Error(err)) => return Some(Err(err)),
-        };
-        self.inner_by_name
-            .insert(name.to_owned(), vec![client.clone()]);
+            Ok(language_server) => {
+                registry
+                    .inner_by_name
+                    .insert(name.to_owned(), vec![language_server.clone()]);
 
-        Some(Ok(client))
+                Some(Ok(language_server))
+            }
+            Err(StartupError::NoRequiredRootFound) => None,
+            Err(StartupError::Error(err)) => Some(Err(err)),
+        }
     }
 
     pub fn stop(&mut self, name: &str) {
@@ -706,13 +629,15 @@ impl Registry {
     pub fn get<'a>(
         &'a mut self,
         language_config: &'a LanguageConfiguration,
-        doc_path: Option<&'a std::path::Path>,
+        doc_path: Option<&'a Path>,
         root_dirs: &'a [PathBuf],
         enable_snippets: bool,
-    ) -> impl Iterator<Item = (LanguageServerName, Result<Arc<Client>>)> + 'a {
+    ) -> impl Iterator<Item = (LanguageServerName, Result<Arc<LanguageServer>>)> + use<'a> {
+        let registry = self;
+
         language_config.language_servers.iter().filter_map(
             move |LanguageServerFeatures { name, .. }| {
-                if let Some(clients) = self.inner_by_name.get(name) {
+                if let Some(clients) = registry.inner_by_name.get(name) {
                     // If the clients vec is empty, do not automatically start a client
                     // for this server. The empty vec is a tombstone left to mean that a
                     // server has been manually stopped and shouldn't be started automatically.
@@ -721,17 +646,22 @@ impl Registry {
                         return None;
                     }
 
-                    if let Some((_, client)) = clients.iter().enumerate().find(|(i, client)| {
-                        let manual_roots = language_config
-                            .workspace_lsp_roots
-                            .as_deref()
-                            .unwrap_or(root_dirs);
-                        client.try_add_doc(&language_config.roots, manual_roots, doc_path, *i == 0)
+                    if let Some((_, client)) = clients.iter().enumerate().find(|(idx, client)| {
+                        client.try_add_doc(
+                            &language_config.roots,
+                            language_config
+                                .workspace_lsp_roots
+                                .as_deref()
+                                .unwrap_or(root_dirs),
+                            doc_path,
+                            *idx == 0,
+                        )
                     }) {
                         return Some((name.to_owned(), Ok(client.clone())));
                     }
                 }
-                match self.start_client(
+
+                match registry.start(
                     name.clone(),
                     language_config,
                     doc_path,
@@ -739,7 +669,8 @@ impl Registry {
                     enable_snippets,
                 ) {
                     Ok(client) => {
-                        self.inner_by_name
+                        registry
+                            .inner_by_name
                             .entry(name.to_owned())
                             .or_default()
                             .push(client.clone());
@@ -752,9 +683,16 @@ impl Registry {
         )
     }
 
-    pub fn iter_clients(&self) -> impl Iterator<Item = &Arc<Client>> {
+    pub fn iter_clients(&self) -> impl Iterator<Item = &Arc<LanguageServer>> {
         self.inner.values()
     }
+}
+
+#[derive(Debug)]
+pub enum WorkDoneProgress {
+    Begin(WorkDoneProgressBegin),
+    Report(WorkDoneProgressReport),
+    // End(WorkDoneProgressEnd),
 }
 
 #[derive(Debug)]
@@ -762,12 +700,12 @@ pub enum ProgressStatus {
     Created,
     Started {
         title: String,
-        progress: lsp::WorkDoneProgress,
+        progress: WorkDoneProgress,
     },
 }
 
 impl ProgressStatus {
-    pub fn progress(&self) -> Option<&lsp::WorkDoneProgress> {
+    pub fn progress(&self) -> Option<&WorkDoneProgress> {
         match &self {
             ProgressStatus::Created => None,
             ProgressStatus::Started { title: _, progress } => Some(progress),
@@ -779,7 +717,7 @@ impl ProgressStatus {
 /// Acts as a container for progress reported by language servers. Each server
 /// has a unique id assigned at creation through [`Registry`]. This id is then used
 /// to store the progress in this map.
-pub struct LspProgressMap(HashMap<LanguageServerId, HashMap<lsp::ProgressToken, ProgressStatus>>);
+pub struct LspProgressMap(HashMap<LanguageServerId, HashMap<ProgressToken, ProgressStatus>>);
 
 impl LspProgressMap {
     pub fn new() -> Self {
@@ -790,7 +728,7 @@ impl LspProgressMap {
     pub fn progress_map(
         &self,
         id: LanguageServerId,
-    ) -> Option<&HashMap<lsp::ProgressToken, ProgressStatus>> {
+    ) -> Option<&HashMap<ProgressToken, ProgressStatus>> {
         self.0.get(&id)
     }
 
@@ -799,15 +737,11 @@ impl LspProgressMap {
     }
 
     /// Returns last progress status for a given server with `id` and `token`.
-    pub fn progress(
-        &self,
-        id: LanguageServerId,
-        token: &lsp::ProgressToken,
-    ) -> Option<&ProgressStatus> {
+    pub fn progress(&self, id: LanguageServerId, token: &ProgressToken) -> Option<&ProgressStatus> {
         self.0.get(&id).and_then(|values| values.get(token))
     }
 
-    pub fn title(&self, id: LanguageServerId, token: &lsp::ProgressToken) -> Option<&String> {
+    pub fn title(&self, id: LanguageServerId, token: &ProgressToken) -> Option<&String> {
         self.progress(id, token).and_then(|p| match p {
             ProgressStatus::Created => None,
             ProgressStatus::Started { title, .. } => Some(title),
@@ -815,14 +749,14 @@ impl LspProgressMap {
     }
 
     /// Checks if progress `token` for server with `id` is created.
-    pub fn is_created(&mut self, id: LanguageServerId, token: &lsp::ProgressToken) -> bool {
+    pub fn is_created(&mut self, id: LanguageServerId, token: &ProgressToken) -> bool {
         self.0
             .get(&id)
             .map(|values| values.get(token).is_some())
             .unwrap_or_default()
     }
 
-    pub fn create(&mut self, id: LanguageServerId, token: lsp::ProgressToken) {
+    pub fn create(&mut self, id: LanguageServerId, token: ProgressToken) {
         self.0
             .entry(id)
             .or_default()
@@ -833,7 +767,7 @@ impl LspProgressMap {
     pub fn end_progress(
         &mut self,
         id: LanguageServerId,
-        token: &lsp::ProgressToken,
+        token: &ProgressToken,
     ) -> Option<ProgressStatus> {
         self.0.get_mut(&id).and_then(|vals| vals.remove(token))
     }
@@ -842,14 +776,14 @@ impl LspProgressMap {
     pub fn begin(
         &mut self,
         id: LanguageServerId,
-        token: lsp::ProgressToken,
-        status: lsp::WorkDoneProgressBegin,
+        token: ProgressToken,
+        status: WorkDoneProgressBegin,
     ) {
         self.0.entry(id).or_default().insert(
             token,
             ProgressStatus::Started {
                 title: status.title.clone(),
-                progress: lsp::WorkDoneProgress::Begin(status),
+                progress: WorkDoneProgress::Begin(status),
             },
         );
     }
@@ -858,185 +792,110 @@ impl LspProgressMap {
     pub fn update(
         &mut self,
         id: LanguageServerId,
-        token: lsp::ProgressToken,
-        status: lsp::WorkDoneProgressReport,
+        token: ProgressToken,
+        status: WorkDoneProgressReport,
     ) {
         self.0
             .entry(id)
             .or_default()
             .entry(token)
             .and_modify(|e| match e {
-                ProgressStatus::Created => (),
+                ProgressStatus::Created => {}
                 ProgressStatus::Started { progress, .. } => {
-                    *progress = lsp::WorkDoneProgress::Report(status)
+                    *progress = WorkDoneProgress::Report(status);
                 }
             });
     }
 }
 
-struct NewClient(Arc<Client>, UnboundedReceiver<(LanguageServerId, Call)>);
-
-enum StartupError {
+pub enum StartupError {
     NoRequiredRootFound,
     Error(Error),
 }
 
 impl<T: Into<Error>> From<T> for StartupError {
     fn from(value: T) -> Self {
-        StartupError::Error(value.into())
+        Self::Error(value.into())
     }
 }
 
-/// start_client takes both a LanguageConfiguration and a LanguageServerConfiguration to ensure that
-/// it is only called when it makes sense.
-fn start_client(
-    id: LanguageServerId,
-    name: String,
-    config: &LanguageConfiguration,
-    ls_config: &LanguageServerConfiguration,
-    doc_path: Option<&std::path::Path>,
-    root_dirs: &[PathBuf],
-    enable_snippets: bool,
-) -> Result<NewClient, StartupError> {
-    let (workspace, workspace_is_cwd) = helix_loader::find_workspace();
-    let workspace = path::normalize(workspace);
-    let root = find_lsp_workspace(
-        doc_path
-            .and_then(|x| x.parent().and_then(|x| x.to_str()))
-            .unwrap_or("."),
-        &config.roots,
-        config.workspace_lsp_roots.as_deref().unwrap_or(root_dirs),
-        &workspace,
-        workspace_is_cwd,
-    );
+pub mod workspace {
+    use stdx::debug_unreachable;
 
-    // `root_uri` and `workspace_folder` can be empty in case there is no workspace
-    // `root_url` can not, use `workspace` as a fallback
-    let root_path = root.clone().unwrap_or_else(|| workspace.clone());
-    let root_uri = root.and_then(|root| lsp::Url::from_file_path(root).ok());
+    use super::*;
 
-    if let Some(globset) = &ls_config.required_root_patterns {
-        if !root_path
-            .read_dir()?
-            .flatten()
-            .map(|entry| entry.file_name())
-            .any(|entry| globset.is_match(entry))
-        {
-            // TODO: also show the globset that should be matched: https://github.com/BurntSushi/ripgrep/issues/3274
-            warn!("The lsp {name:?} tried to start at {root_path:?} but failed to match it's 'required_root_patterns'");
-            return Err(StartupError::NoRequiredRootFound);
-        }
-    }
+    /// Find an LSP workspace of a file.
+    ///
+    /// Uses the following mechanism:
+    ///
+    /// * If the file is outside `workspace` return `None`.
+    /// * Start at `file` and search the file tree upward.
+    /// * Stop the search at the first `root_dirs` entry that contains `file`.
+    /// * If no `root_dirs` matches `file` stop at workspace.
+    /// * Returns the top most directory that contains a `root_marker`.
+    /// * If no root marker and we stopped at a `root_dirs` entry, return the directory we stopped at.
+    /// * If we stopped at `workspace` instead and `workspace_is_cwd == false` return `None`.
+    /// * If we stopped at `workspace` instead and `workspace_is_cwd == true` return `workspace`.
+    pub fn find(
+        file: &str,
+        root_markers: &RootMarkers,
+        root_dirs: &[PathBuf],
+        workspace: &Path,
+        workspace_is_cwd: bool,
+    ) -> Option<PathBuf> {
+        let file = std::path::Path::new(file);
 
-    let (client, incoming, initialize_notify) = Client::start(
-        &ls_config.command,
-        &ls_config.args,
-        ls_config.config.clone(),
-        &ls_config.environment,
-        root_path,
-        root_uri,
-        id,
-        name,
-        ls_config.timeout,
-    )?;
-
-    let client = Arc::new(client);
-
-    // Initialize the client asynchronously
-    let _client = client.clone();
-    tokio::spawn(async move {
-        use futures_util::TryFutureExt;
-        let value = _client
-            .capabilities
-            .get_or_try_init(|| {
-                _client
-                    .initialize(enable_snippets)
-                    .map_ok(|response| response.capabilities)
-            })
-            .await;
-
-        if let Err(e) = value {
-            log::error!("failed to initialize language server: {}", e);
-            return;
-        }
-
-        // next up, notify<initialized>
-        _client.notify::<lsp::notification::Initialized>(lsp::InitializedParams {});
-
-        initialize_notify.notify_one();
-    });
-
-    Ok(NewClient(client, incoming))
-}
-
-/// Find an LSP workspace of a file using the following mechanism:
-/// * if the file is outside `workspace` return `None`
-/// * start at `file` and search the file tree upward
-/// * stop the search at the first `root_dirs` entry that contains `file`
-/// * if no `root_dirs` matches `file` stop at workspace
-/// * Returns the top most directory that contains a `root_marker`
-/// * If no root marker and we stopped at a `root_dirs` entry, return the directory we stopped at
-/// * If we stopped at `workspace` instead and `workspace_is_cwd == false` return `None`
-/// * If we stopped at `workspace` instead and `workspace_is_cwd == true` return `workspace`
-pub fn find_lsp_workspace(
-    file: &str,
-    root_markers: &RootMarkers,
-    root_dirs: &[PathBuf],
-    workspace: &Path,
-    workspace_is_cwd: bool,
-) -> Option<PathBuf> {
-    let file = std::path::Path::new(file);
-    let mut file = if file.is_absolute() {
-        file.to_path_buf()
-    } else {
-        let current_dir = helix_stdx::env::current_working_dir();
-        current_dir.join(file)
-    };
-    file = path::normalize(&file);
-
-    if !file.starts_with(workspace) {
-        return None;
-    }
-
-    let mut top_marker = None;
-    for ancestor in file.ancestors() {
-        let Ok(mut dir) = fs::read_dir(ancestor) else {
-            continue;
+        let mut file = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            let current_dir = stdx::env::current_working_dir();
+            current_dir.join(file)
         };
 
-        if dir.any(|entry| {
-            if let Ok(entry) = entry {
-                return root_markers.is_match(entry.file_name());
+        file = path::normalize(&file);
+
+        if !file.starts_with(workspace) {
+            return None;
+        }
+
+        let mut top_marker = None;
+
+        for ancestor in file.ancestors() {
+            let Ok(mut dir) = fs::read_dir(ancestor) else {
+                continue;
+            };
+
+            if dir.any(|entry| entry.is_ok_and(|entry| root_markers.is_match(entry.file_name()))) {
+                top_marker = Some(ancestor);
             }
-            false
-        }) {
-            top_marker = Some(ancestor);
+
+            if root_dirs
+                .iter()
+                .any(|root_dir| path::normalize(workspace.join(root_dir)) == ancestor)
+            {
+                // If the workspace is the CWD do not search
+                // any higher for workspaces but specify.
+                return Some(top_marker.unwrap_or(workspace).to_owned());
+            }
+
+            if ancestor == workspace {
+                // If the workspace is the CWD, let the
+                // LSP decide what the workspace is.
+                return top_marker
+                    .or_else(|| (!workspace_is_cwd).then_some(workspace))
+                    .map(Path::to_owned);
+            }
         }
 
-        if root_dirs
-            .iter()
-            .any(|root_dir| path::normalize(workspace.join(root_dir)) == ancestor)
-        {
-            // if the worskapce is the cwd do not search any higher for workspaces
-            // but specify
-            return Some(top_marker.unwrap_or(workspace).to_owned());
-        }
-        if ancestor == workspace {
-            // if the workspace is the CWD, let the LSP decide what the workspace
-            // is
-            return top_marker
-                .or_else(|| (!workspace_is_cwd).then_some(workspace))
-                .map(Path::to_owned);
-        }
+        debug_unreachable!("workspace must be an ancestor of <file>");
+
+        None
     }
-
-    debug_assert!(false, "workspace must be an ancestor of <file>");
-    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{lsp, util::*, OffsetEncoding};
+    use super::{OffsetEncoding, types, util::*};
     use helix_core::Rope;
 
     #[test]
@@ -1044,7 +903,7 @@ mod tests {
         macro_rules! test_case {
             ($doc:expr, ($x:expr, $y:expr) => $want:expr) => {
                 let doc = Rope::from($doc);
-                let pos = lsp::Position::new($x, $y);
+                let pos = types::Position::new($x, $y);
                 assert_eq!($want, lsp_pos_to_pos(&doc, pos, OffsetEncoding::Utf16));
                 assert_eq!($want, lsp_pos_to_pos(&doc, pos, OffsetEncoding::Utf8))
             };
@@ -1066,7 +925,7 @@ mod tests {
 
     #[test]
     fn emoji_format_gh_4791() {
-        use lsp::{Position, Range, TextEdit};
+        use types::{Position, Range, TextEdit};
 
         let edits = vec![
             TextEdit {
@@ -1109,7 +968,7 @@ mod tests {
         // Regression for issue #15514: a language server may send overlapping text edits.
         // Feeding overlapping ranges to `ChangeSet::from_changes` violates its sorted/non-overlapping
         // precondition and underflows `retain(from - last)`. The overlapping edit must be discarded here
-        use lsp::{Position, Range, TextEdit};
+        use types::{Position, Range, TextEdit};
 
         let edit = |sc, ec, text: &str| TextEdit {
             range: Range {
@@ -1135,7 +994,7 @@ mod tests {
     fn unsorted_edits_are_applied() {
         // Out-of-order (but non-overlapping) edits must all land; the sort keeps
         // every edit rather than dropping the earlier-positioned one.
-        use lsp::{Position, Range, TextEdit};
+        use types::{Position, Range, TextEdit};
 
         let edit = |sc, ec, text: &str| TextEdit {
             range: Range {

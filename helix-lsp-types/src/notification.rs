@@ -1,84 +1,145 @@
+use std::{
+    convert::TryFrom,
+    fmt::{self, Display, Formatter},
+};
+
 use super::*;
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 pub trait Notification {
     type Params: DeserializeOwned + Serialize + Send + Sync + 'static;
-    const METHOD: &'static str;
+    const METHOD: NotificationMethod;
+    const MESSAGE_DIRECTION: MessageDirection;
 }
 
-#[macro_export]
-macro_rules! lsp_notification {
-    ("$/cancelRequest") => {
-        $crate::notification::Cancel
-    };
-    ("$/setTrace") => {
-        $crate::notification::SetTrace
-    };
-    ("$/logTrace") => {
-        $crate::notification::LogTrace
-    };
-    ("initialized") => {
-        $crate::notification::Initialized
-    };
-    ("exit") => {
-        $crate::notification::Exit
-    };
+#[derive(PartialEq, Eq, Hash, Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "&str")]
+pub enum NotificationMethod {
+    WorkspaceDidChangeWorkspaceFolders,
+    WindowWorkDoneProgressCancel,
+    WorkspaceDidCreateFiles,
+    WorkspaceDidRenameFiles,
+    WorkspaceDidDeleteFiles,
+    NotebookDocumentDidOpen,
+    NotebookDocumentDidChange,
+    NotebookDocumentDidSave,
+    NotebookDocumentDidClose,
+    Initialized,
+    Exit,
+    WorkspaceDidChangeConfiguration,
+    WindowShowMessage,
+    WindowLogMessage,
+    TelemetryEvent,
+    TextDocumentDidOpen,
+    TextDocumentDidChange,
+    TextDocumentDidClose,
+    TextDocumentDidSave,
+    TextDocumentWillSave,
+    WorkspaceDidChangeWatchedFiles,
+    TextDocumentPublishDiagnostics,
+    SetTrace,
+    LogTrace,
+    CancelRequest,
+    Progress,
+}
 
-    ("window/showMessage") => {
-        $crate::notification::ShowMessage
-    };
-    ("window/logMessage") => {
-        $crate::notification::LogMessage
-    };
-    ("window/workDoneProgress/cancel") => {
-        $crate::notification::WorkDoneProgressCancel
-    };
+impl NotificationMethod {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorkspaceDidChangeWorkspaceFolders => "workspace/didChangeWorkspaceFolders",
+            Self::WindowWorkDoneProgressCancel => "window/workDoneProgress/cancel",
+            Self::WorkspaceDidCreateFiles => "workspace/didCreateFiles",
+            Self::WorkspaceDidRenameFiles => "workspace/didRenameFiles",
+            Self::WorkspaceDidDeleteFiles => "workspace/didDeleteFiles",
+            Self::NotebookDocumentDidOpen => "notebookDocument/didOpen",
+            Self::NotebookDocumentDidChange => "notebookDocument/didChange",
+            Self::NotebookDocumentDidSave => "notebookDocument/didSave",
+            Self::NotebookDocumentDidClose => "notebookDocument/didClose",
+            Self::Initialized => "initialized",
+            Self::Exit => "exit",
+            Self::WorkspaceDidChangeConfiguration => "workspace/didChangeConfiguration",
+            Self::WindowShowMessage => "window/showMessage",
+            Self::WindowLogMessage => "window/logMessage",
+            Self::TelemetryEvent => "telemetry/event",
+            Self::TextDocumentDidOpen => "textDocument/didOpen",
+            Self::TextDocumentDidChange => "textDocument/didChange",
+            Self::TextDocumentDidClose => "textDocument/didClose",
+            Self::TextDocumentDidSave => "textDocument/didSave",
+            Self::TextDocumentWillSave => "textDocument/willSave",
+            Self::WorkspaceDidChangeWatchedFiles => "workspace/didChangeWatchedFiles",
+            Self::TextDocumentPublishDiagnostics => "textDocument/publishDiagnostics",
+            Self::SetTrace => "$/setTrace",
+            Self::LogTrace => "$/logTrace",
+            Self::CancelRequest => "$/cancelRequest",
+            Self::Progress => "$/progress",
+        }
+    }
+}
 
-    ("telemetry/event") => {
-        $crate::notification::TelemetryEvent
-    };
+impl<'method> TryFrom<&'method str> for NotificationMethod {
+    type Error = NonStandardMethod<'method>;
 
-    ("textDocument/didOpen") => {
-        $crate::notification::DidOpenTextDocument
-    };
-    ("textDocument/didChange") => {
-        $crate::notification::DidChangeTextDocument
-    };
-    ("textDocument/willSave") => {
-        $crate::notification::WillSaveTextDocument
-    };
-    ("textDocument/didSave") => {
-        $crate::notification::DidSaveTextDocument
-    };
-    ("textDocument/didClose") => {
-        $crate::notification::DidCloseTextDocument
-    };
-    ("textDocument/publishDiagnostics") => {
-        $crate::notification::PublishDiagnostics
-    };
+    /// Creates a new [`NotificationMethod`] from a `&str`.
+    ///
+    /// # Errors
+    ///
+    /// If a method is not part of the standard specification, it will return
+    /// [`NonStandardMethod`].
+    #[inline]
+    fn try_from(method: &'method str) -> Result<Self, Self::Error> {
+        let method = match method {
+            "workspace/didChangeWorkspaceFolders" => Self::WorkspaceDidChangeWorkspaceFolders,
+            "window/workDoneProgress/cancel" => Self::WindowWorkDoneProgressCancel,
+            "workspace/didCreateFiles" => Self::WorkspaceDidCreateFiles,
+            "workspace/didRenameFiles" => Self::WorkspaceDidRenameFiles,
+            "workspace/didDeleteFiles" => Self::WorkspaceDidDeleteFiles,
+            "notebookDocument/didOpen" => Self::NotebookDocumentDidOpen,
+            "notebookDocument/didChange" => Self::NotebookDocumentDidChange,
+            "notebookDocument/didSave" => Self::NotebookDocumentDidSave,
+            "notebookDocument/didClose" => Self::NotebookDocumentDidClose,
+            "initialized" => Self::Initialized,
+            "exit" => Self::Exit,
+            "workspace/didChangeConfiguration" => Self::WorkspaceDidChangeConfiguration,
+            "window/showMessage" => Self::WindowShowMessage,
+            "window/logMessage" => Self::WindowLogMessage,
+            "telemetry/event" => Self::TelemetryEvent,
+            "textDocument/didOpen" => Self::TextDocumentDidOpen,
+            "textDocument/didChange" => Self::TextDocumentDidChange,
+            "textDocument/didClose" => Self::TextDocumentDidClose,
+            "textDocument/didSave" => Self::TextDocumentDidSave,
+            "textDocument/willSave" => Self::TextDocumentWillSave,
+            "workspace/didChangeWatchedFiles" => Self::WorkspaceDidChangeWatchedFiles,
+            "textDocument/publishDiagnostics" => Self::TextDocumentPublishDiagnostics,
+            "$/setTrace" => Self::SetTrace,
+            "$/logTrace" => Self::LogTrace,
+            "$/cancelRequest" => Self::CancelRequest,
+            "$/progress" => Self::Progress,
+            _ => {
+                std::hint::cold_path();
+                return Err(NonStandardMethod(method));
+            }
+        };
 
-    ("workspace/didChangeConfiguration") => {
-        $crate::notification::DidChangeConfiguration
-    };
-    ("workspace/didChangeWatchedFiles") => {
-        $crate::notification::DidChangeWatchedFiles
-    };
-    ("workspace/didChangeWorkspaceFolders") => {
-        $crate::notification::DidChangeWorkspaceFolders
-    };
-    ("$/progress") => {
-        $crate::notification::Progress
-    };
-    ("workspace/didCreateFiles") => {
-        $crate::notification::DidCreateFiles
-    };
-    ("workspace/didRenameFiles") => {
-        $crate::notification::DidRenameFiles
-    };
-    ("workspace/didDeleteFiles") => {
-        $crate::notification::DidDeleteFiles
-    };
+        Ok(method)
+    }
+}
+
+impl From<NotificationMethod> for String {
+    #[inline]
+    fn from(method: NotificationMethod) -> Self {
+        method.as_str().to_owned()
+    }
+}
+
+impl Display for NotificationMethod {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let method = self.as_str();
+        write!(f, "{method}")
+    }
 }
 
 /// The base protocol now offers support for request cancellation. To cancel a request,
@@ -91,18 +152,20 @@ macro_rules! lsp_notification {
 pub enum Cancel {}
 
 impl Notification for Cancel {
+    const METHOD: NotificationMethod = NotificationMethod::CancelRequest;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::Both;
     type Params = CancelParams;
-    const METHOD: &'static str = "$/cancelRequest";
 }
 
 /// A notification that should be used by the client to modify the trace
 /// setting of the server.
 #[derive(Debug)]
-pub enum SetTrace {}
+pub enum SetTraceNotification {}
 
-impl Notification for SetTrace {
+impl Notification for SetTraceNotification {
+    const METHOD: NotificationMethod = NotificationMethod::SetTrace;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = SetTraceParams;
-    const METHOD: &'static str = "$/setTrace";
 }
 
 /// A notification to log the trace of the server’s execution.
@@ -111,11 +174,12 @@ impl Notification for SetTrace {
 /// `LogTrace` should be used for systematic trace reporting. For single debugging messages,
 /// the server should send `LogMessage` notifications.
 #[derive(Debug)]
-pub enum LogTrace {}
+pub enum LogTraceNotification {}
 
-impl Notification for LogTrace {
+impl Notification for LogTraceNotification {
+    const METHOD: NotificationMethod = NotificationMethod::LogTrace;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = LogTraceParams;
-    const METHOD: &'static str = "$/logTrace";
 }
 
 /// The initialized notification is sent from the client to the server after the client received
@@ -123,112 +187,123 @@ impl Notification for LogTrace {
 /// notification to the server. The server can use the initialized notification for example to
 /// dynamically register capabilities.
 #[derive(Debug)]
-pub enum Initialized {}
+pub enum InitializedNotification {}
 
-impl Notification for Initialized {
+impl Notification for InitializedNotification {
+    const METHOD: NotificationMethod = NotificationMethod::Initialized;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = InitializedParams;
-    const METHOD: &'static str = "initialized";
 }
 
 /// A notification to ask the server to exit its process.
 /// The server should exit with success code 0 if the shutdown request has been received before;
 /// otherwise with error code 1.
 #[derive(Debug)]
-pub enum Exit {}
+pub enum ExitNotification {}
 
-impl Notification for Exit {
+impl Notification for ExitNotification {
+    const METHOD: NotificationMethod = NotificationMethod::Exit;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = ();
-    const METHOD: &'static str = "exit";
 }
 
 /// The show message notification is sent from a server to a client to ask the client to display a particular message
 /// in the user interface.
 #[derive(Debug)]
-pub enum ShowMessage {}
+pub enum ShowMessageNotification {}
 
-impl Notification for ShowMessage {
+impl Notification for ShowMessageNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WindowShowMessage;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = ShowMessageParams;
-    const METHOD: &'static str = "window/showMessage";
 }
 
 /// The log message notification is sent from the server to the client to ask the client to log a particular message.
 #[derive(Debug)]
-pub enum LogMessage {}
+pub enum LogMessageNotification {}
 
-impl Notification for LogMessage {
+impl Notification for LogMessageNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WindowLogMessage;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = LogMessageParams;
-    const METHOD: &'static str = "window/logMessage";
 }
 
 /// The telemetry notification is sent from the server to the client to ask the client to log a telemetry event.
 /// The protocol doesn't specify the payload since no interpretation of the data happens in the protocol. Most clients even don't handle
 /// the event directly but forward them to the extensions owning the corresponding server issuing the event.
 #[derive(Debug)]
-pub enum TelemetryEvent {}
+pub enum TelemetryEventNotification {}
 
-impl Notification for TelemetryEvent {
-    type Params = OneOf<LSPObject, LSPArray>;
-    const METHOD: &'static str = "telemetry/event";
+impl Notification for TelemetryEventNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TelemetryEvent;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
+    type Params = LSPAny;
 }
 
 /// A notification sent from the client to the server to signal the change of configuration settings.
 #[derive(Debug)]
-pub enum DidChangeConfiguration {}
+pub enum DidChangeConfigurationNotification {}
 
-impl Notification for DidChangeConfiguration {
+impl Notification for DidChangeConfigurationNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidChangeConfiguration;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidChangeConfigurationParams;
-    const METHOD: &'static str = "workspace/didChangeConfiguration";
 }
 
 /// The document open notification is sent from the client to the server to signal newly opened text documents.
 /// The document's truth is now managed by the client and the server must not try to read the document's truth
 /// using the document's uri.
 #[derive(Debug)]
-pub enum DidOpenTextDocument {}
+pub enum DidOpenTextDocumentNotification {}
 
-impl Notification for DidOpenTextDocument {
+impl Notification for DidOpenTextDocumentNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentDidOpen;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidOpenTextDocumentParams;
-    const METHOD: &'static str = "textDocument/didOpen";
 }
 
 /// The document change notification is sent from the client to the server to signal changes to a text document.
 /// In 2.0 the shape of the params has changed to include proper version numbers and language ids.
 #[derive(Debug)]
-pub enum DidChangeTextDocument {}
+pub enum DidChangeTextDocumentNotification {}
 
-impl Notification for DidChangeTextDocument {
+impl Notification for DidChangeTextDocumentNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentDidChange;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidChangeTextDocumentParams;
-    const METHOD: &'static str = "textDocument/didChange";
 }
 
 /// The document will save notification is sent from the client to the server before the document
 /// is actually saved.
 #[derive(Debug)]
-pub enum WillSaveTextDocument {}
+pub enum WillSaveTextDocumentNotification {}
 
-impl Notification for WillSaveTextDocument {
+impl Notification for WillSaveTextDocumentNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentWillSave;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WillSaveTextDocumentParams;
-    const METHOD: &'static str = "textDocument/willSave";
 }
 
 /// The document close notification is sent from the client to the server when the document got closed in the client.
 /// The document's truth now exists where the document's uri points to (e.g. if the document's uri is a file uri
 /// the truth now exists on disk).
 #[derive(Debug)]
-pub enum DidCloseTextDocument {}
+pub enum DidCloseTextDocumentNotification {}
 
-impl Notification for DidCloseTextDocument {
+impl Notification for DidCloseTextDocumentNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentDidClose;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidCloseTextDocumentParams;
-    const METHOD: &'static str = "textDocument/didClose";
 }
 
 /// The document save notification is sent from the client to the server when the document was saved in the client.
 #[derive(Debug)]
-pub enum DidSaveTextDocument {}
+pub enum DidSaveTextDocumentNotification {}
 
-impl Notification for DidSaveTextDocument {
+impl Notification for DidSaveTextDocumentNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentDidSave;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidSaveTextDocumentParams;
-    const METHOD: &'static str = "textDocument/didSave";
 }
 
 /// The watched files notification is sent from the client to the server when the client detects changes to files and folders
@@ -236,126 +311,83 @@ impl Notification for DidSaveTextDocument {
 /// It is recommended that servers register for these file system events using the registration mechanism.
 /// In former implementations clients pushed file events without the server actively asking for it.
 #[derive(Debug)]
-pub enum DidChangeWatchedFiles {}
+pub enum DidChangeWatchedFilesNotification {}
 
-impl Notification for DidChangeWatchedFiles {
+impl Notification for DidChangeWatchedFilesNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidChangeWatchedFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidChangeWatchedFilesParams;
-    const METHOD: &'static str = "workspace/didChangeWatchedFiles";
 }
 
 /// The workspace/didChangeWorkspaceFolders notification is sent from the client to the server to inform the server
 /// about workspace folder configuration changes
 #[derive(Debug)]
-pub enum DidChangeWorkspaceFolders {}
+pub enum DidChangeWorkspaceFoldersNotification {}
 
-impl Notification for DidChangeWorkspaceFolders {
+impl Notification for DidChangeWorkspaceFoldersNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidChangeWorkspaceFolders;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DidChangeWorkspaceFoldersParams;
-    const METHOD: &'static str = "workspace/didChangeWorkspaceFolders";
 }
 
 /// Diagnostics notification are sent from the server to the client to signal results of validation runs.
 #[derive(Debug)]
-pub enum PublishDiagnostics {}
+pub enum PublishDiagnosticsNotification {}
 
-impl Notification for PublishDiagnostics {
+impl Notification for PublishDiagnosticsNotification {
+    const METHOD: NotificationMethod = NotificationMethod::TextDocumentPublishDiagnostics;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
     type Params = PublishDiagnosticsParams;
-    const METHOD: &'static str = "textDocument/publishDiagnostics";
 }
 
 /// The progress notification is sent from the server to the client to ask
 /// the client to indicate progress.
 #[derive(Debug)]
-pub enum Progress {}
+pub enum ProgressNotification {}
 
-impl Notification for Progress {
+impl Notification for ProgressNotification {
+    const METHOD: NotificationMethod = NotificationMethod::Progress;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::Both;
     type Params = ProgressParams;
-    const METHOD: &'static str = "$/progress";
 }
 
 /// The `window/workDoneProgress/cancel` notification is sent from the client
 /// to the server to cancel a progress initiated on the server side using the `window/workDoneProgress/create`.
 #[derive(Debug)]
-pub enum WorkDoneProgressCancel {}
+pub enum WorkDoneProgressCancelNotification {}
 
-impl Notification for WorkDoneProgressCancel {
+impl Notification for WorkDoneProgressCancelNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WindowWorkDoneProgressCancel;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = WorkDoneProgressCancelParams;
-    const METHOD: &'static str = "window/workDoneProgress/cancel";
 }
 
 /// The did create files notification is sent from the client to the server when files were created from within the client.
 #[derive(Debug)]
-pub enum DidCreateFiles {}
+pub enum DidCreateFilesNotification {}
 
-impl Notification for DidCreateFiles {
+impl Notification for DidCreateFilesNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidCreateFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = CreateFilesParams;
-    const METHOD: &'static str = "workspace/didCreateFiles";
 }
 
 /// The did rename files notification is sent from the client to the server when files were renamed from within the client.
 #[derive(Debug)]
-pub enum DidRenameFiles {}
+pub enum DidRenameFilesNotification {}
 
-impl Notification for DidRenameFiles {
+impl Notification for DidRenameFilesNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidRenameFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = RenameFilesParams;
-    const METHOD: &'static str = "workspace/didRenameFiles";
 }
 
 /// The did delete files notification is sent from the client to the server when files were deleted from within the client.
 #[derive(Debug)]
-pub enum DidDeleteFiles {}
+pub enum DidDeleteFilesNotification {}
 
-impl Notification for DidDeleteFiles {
+impl Notification for DidDeleteFilesNotification {
+    const METHOD: NotificationMethod = NotificationMethod::WorkspaceDidDeleteFiles;
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
     type Params = DeleteFilesParams;
-    const METHOD: &'static str = "workspace/didDeleteFiles";
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    fn fake_call<N>()
-    where
-        N: Notification,
-        N::Params: serde::Serialize,
-    {
-    }
-
-    macro_rules! check_macro {
-        ($name:tt) => {
-            // check whether the macro name matches the method
-            assert_eq!(<lsp_notification!($name) as Notification>::METHOD, $name);
-            // test whether type checking passes for each component
-            fake_call::<lsp_notification!($name)>();
-        };
-    }
-
-    #[test]
-    fn check_macro_definitions() {
-        check_macro!("$/cancelRequest");
-        check_macro!("$/progress");
-        check_macro!("$/logTrace");
-        check_macro!("$/setTrace");
-        check_macro!("initialized");
-        check_macro!("exit");
-        check_macro!("window/showMessage");
-        check_macro!("window/logMessage");
-        check_macro!("window/workDoneProgress/cancel");
-        check_macro!("telemetry/event");
-        check_macro!("textDocument/didOpen");
-        check_macro!("textDocument/didChange");
-        check_macro!("textDocument/willSave");
-        check_macro!("textDocument/didSave");
-        check_macro!("textDocument/didClose");
-        check_macro!("textDocument/publishDiagnostics");
-        check_macro!("workspace/didChangeConfiguration");
-        check_macro!("workspace/didChangeWatchedFiles");
-        check_macro!("workspace/didChangeWorkspaceFolders");
-        check_macro!("workspace/didCreateFiles");
-        check_macro!("workspace/didRenameFiles");
-        check_macro!("workspace/didDeleteFiles");
-    }
-
-    #[test]
-    #[cfg(feature = "proposed")]
-    fn check_proposed_macro_definitions() {}
 }

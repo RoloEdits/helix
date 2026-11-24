@@ -7,7 +7,6 @@ use helix_core::Selection;
 use helix_dap::{
     self as dap, registry::DebugAdapterId, Client, ConnectionType, Payload, Request, ThreadId,
 };
-use helix_lsp::block_on;
 use log::{error, warn};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -126,7 +125,7 @@ pub fn breakpoints_changed(
         .collect::<Vec<_>>();
 
     let request = debugger.set_breakpoints(path, source_breakpoints);
-    match block_on(request) {
+    match lsp::block_on(request) {
         Ok(Some(dap_breakpoints)) => {
             for (breakpoint, dap_breakpoint) in breakpoints.iter_mut().zip(dap_breakpoints) {
                 breakpoint.id = dap_breakpoint.id;

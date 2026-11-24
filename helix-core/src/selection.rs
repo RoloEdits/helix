@@ -154,6 +154,7 @@ impl Range {
     }
 
     /// Check two ranges for overlap.
+    #[inline]
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         // To my eye, it's non-obvious why this works, but I arrived
